@@ -13,6 +13,7 @@
 #   -s, --skip-hash-check  Skip hash validation (use with caution!)
 #   -q, --quiet            Hide extraneous messages
 #   -a, --all              Update all apps (alternative to '*')
+#       --skip-update-repo Skip automatic repository updates when updating apps
 
 . "$PSScriptRoot\..\lib\getopt.ps1"
 . "$PSScriptRoot\..\lib\json.ps1" # 'save_install_info' in 'manifest.ps1' (indirectly)
@@ -29,7 +30,7 @@ if (get_config USE_SQLITE_CACHE) {
     . "$PSScriptRoot\..\lib\database.ps1"
 }
 
-$opt, $apps, $err = getopt $args 'gfiksqa' 'global', 'force', 'independent', 'no-cache', 'skip-hash-check', 'quiet', 'all'
+$opt, $apps, $err = getopt $args 'gfiksqa' 'global', 'force', 'independent', 'no-cache', 'skip-hash-check', 'quiet', 'all', 'skip-update-repo'
 if ($err) { error "scoop update: $err"; exit 1 }
 $global = $opt.g -or $opt.global
 $force = $opt.f -or $opt.force
@@ -38,6 +39,7 @@ $use_cache = !($opt.k -or $opt.'no-cache')
 $quiet = $opt.q -or $opt.quiet
 $independent = $opt.i -or $opt.independent
 $all = $opt.a -or $opt.all
+$skip_update_repo = $opt.'skip-update-repo'
 
 # load config
 $configRepo = get_config SCOOP_REPO
@@ -59,7 +61,7 @@ if (($PSVersionTable.PSVersion.Major) -lt 5) {
     Write-Output 'Upgrade PowerShell: https://docs.microsoft.com/en-us/powershell/scripting/install/installing-powershell-core-on-windows'
     break
 }
-$show_update_log = get_config SHOW_UPDATE_LOG $true
+$show_update_log = get_config SHOW_UPDATE_LOG $false
 
 function Sync-Scoop {
     [CmdletBinding()]
@@ -68,13 +70,16 @@ function Sync-Scoop {
     )
     # Test if Scoop Core is hold
     if (Test-ScoopCoreOnHold) {
+        Write-Host "'Scoop': Update skipped." -ForegroundColor Yellow
         return
     }
 
     # check for git
-    if (!(Test-GitAvailable)) { abort "Scoop uses Git to update itself. Run 'scoop install git' and try again." }
+    if (!(Test-GitAvailable)) {
+        Write-Host "'Scoop': Update failed." -ForegroundColor Red
+        abort "Scoop uses Git to update itself. Run 'scoop install git' and try again."
+    }
 
-    Write-Host 'Updating Scoop...'
     $currentdir = versiondir 'scoop' 'current'
     if (!(Test-Path "$currentdir\.git")) {
         $newdir = "$currentdir\..\new"
@@ -84,8 +89,9 @@ function Sync-Scoop {
         Invoke-Git -ArgumentList @('clone', '-q', $configRepo, '--branch', $configBranch, '--single-branch', $newdir)
 
         # check if scoop was successful downloaded
-        if (!(Test-Path "$newdir\bin\scoop.ps1")) {
-            Remove-Item $newdir -Force -Recurse
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path "$newdir\bin\scoop.ps1")) {
+            Write-Host "'Scoop': Update failed." -ForegroundColor Red
+            Remove-Item $newdir -Force -Recurse -ErrorAction SilentlyContinue
             abort "Scoop download failed. If this appears several times, try removing SCOOP_REPO by 'scoop config rm SCOOP_REPO'"
         } else {
             # replace non-git scoop with the git version
@@ -97,6 +103,8 @@ function Sync-Scoop {
                 abort "Scoop update failed. Folder in use. Please rename folders $currentdir to ``old`` and $newdir to ``current``."
             }
         }
+
+        Write-Host "'Scoop': Updated." -ForegroundColor Green
     } else {
         if (Test-Path "$currentdir\..\old") {
             Remove-Item "$currentdir\..\old" -Recurse -Force -ErrorAction SilentlyContinue
@@ -116,6 +124,7 @@ function Sync-Scoop {
                 Invoke-Git -Path $currentdir -ArgumentList @('stash', 'push', '-m', "WIP at $([System.DateTime]::Now.ToString('o'))", '-u', '-q')
             } else {
                 warn 'Uncommitted changes detected. Update aborted.'
+                Write-Host "'Scoop': Update aborted." -ForegroundColor Yellow
                 return
             }
         }
@@ -129,23 +138,51 @@ function Sync-Scoop {
         if ($isRepoChanged -or $isBranchChanged) {
             # Reset git fetch refs, so that it can fetch all branches (GH-3368)
             Invoke-Git -Path $currentdir -ArgumentList @('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "'Scoop': Update failed." -ForegroundColor Red
+                abort 'Update failed.'
+            }
             # fetch remote branch
             Invoke-Git -Path $currentdir -ArgumentList @('fetch', '--force', 'origin', "refs/heads/$configBranch`:refs/remotes/origin/$configBranch", '-q')
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "'Scoop': Update failed." -ForegroundColor Red
+                abort 'Update failed.'
+            }
             # checkout and track the branch
             Invoke-Git -Path $currentdir -ArgumentList @('checkout', '-B', $configBranch, '-t', "origin/$configBranch", '-q')
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "'Scoop': Update failed." -ForegroundColor Red
+                abort 'Update failed.'
+            }
             # reset branch HEAD
             Invoke-Git -Path $currentdir -ArgumentList @('reset', '--hard', "origin/$configBranch", '-q')
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "'Scoop': Update failed." -ForegroundColor Red
+                abort 'Update failed.'
+            }
         } else {
             Invoke-Git -Path $currentdir -ArgumentList @('pull', '--tags', '--force', '-q')
         }
 
         $res = $lastexitcode
+        if ($res -ne 0) {
+            Write-Host "'Scoop': Update failed." -ForegroundColor Red
+            abort 'Update failed.'
+        }
+
         if ($Log) {
             Invoke-GitLog -Path $currentdir -CommitHash $previousCommit
         }
 
-        if ($res -ne 0) {
+        $updatedCommit = Invoke-Git -Path $currentdir -ArgumentList @('rev-parse', 'HEAD')
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "'Scoop': Update failed." -ForegroundColor Red
             abort 'Update failed.'
+        }
+        if ($previousCommit -ne $updatedCommit) {
+            Write-Host "'Scoop': Updated." -ForegroundColor Green
+        } else {
+            Write-Host "'Scoop': Already up to date." -ForegroundColor DarkGray
         }
     }
 
@@ -156,8 +193,6 @@ function Sync-Bucket {
     Param (
         [Switch]$Log
     )
-    Write-Host 'Updating Buckets...'
-
     if (!(Test-Path (Join-Path (Find-BucketDirectory 'main' -Root) '.git'))) {
         info "Converting 'main' bucket to git repo..."
         $status = rm_bucket 'main'
@@ -180,7 +215,9 @@ function Sync-Bucket {
         }
     }
 
-    $buckets | Where-Object { !$_.valid } | ForEach-Object { Write-Host "'$($_.name)' is not a git repository. Skipped." }
+    $buckets | Where-Object { !$_.valid } | ForEach-Object { Write-Host "'$($_.name)': Not a git repository. Skipped." -ForegroundColor Yellow }
+
+    $failedBuckets = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
 
     $updatedFiles = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
     $removedFiles = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
@@ -195,11 +232,32 @@ function Sync-Bucket {
             $innerBucketLoc = Find-BucketDirectory $name
 
             $previousCommit = Invoke-Git -Path $bucketLoc -ArgumentList @('rev-parse', 'HEAD')
-            Invoke-Git -Path $bucketLoc -ArgumentList @('pull', '-q')
-            if ($using:Log) {
-                Invoke-GitLog -Path $bucketLoc -Name $name -CommitHash $previousCommit
+            $updatedCommit = $null
+            if ($LASTEXITCODE -ne 0) {
+                [void]($using:failedBuckets).Add($name)
+                Write-Host "'$name': Update failed." -ForegroundColor Red
+            } else {
+                Invoke-Git -Path $bucketLoc -ArgumentList @('pull', '-q') | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    [void]($using:failedBuckets).Add($name)
+                    Write-Host "'$name': Update failed." -ForegroundColor Red
+                } else {
+                    if ($using:Log) {
+                        Invoke-GitLog -Path $bucketLoc -Name $name -CommitHash $previousCommit
+                    }
+                    $updatedCommit = Invoke-Git -Path $bucketLoc -ArgumentList @('rev-parse', 'HEAD')
+                    if ($LASTEXITCODE -ne 0) {
+                        [void]($using:failedBuckets).Add($name)
+                        Write-Host "'$name': Update failed." -ForegroundColor Red
+                        $updatedCommit = $null
+                    } elseif ($previousCommit -ne $updatedCommit) {
+                        Write-Host "'$name': Updated." -ForegroundColor Green
+                    } else {
+                        Write-Host "'$name': Already up to date." -ForegroundColor DarkGray
+                    }
+                }
             }
-            if (get_config USE_SQLITE_CACHE) {
+            if ($previousCommit -and $updatedCommit -and (get_config USE_SQLITE_CACHE)) {
                 Invoke-Git -Path $bucketLoc -ArgumentList @('diff', '--name-status', $previousCommit) | ForEach-Object {
                     $status, $file = $_ -split '\s+', 2
                     $filePath = Join-Path $bucketLoc $file
@@ -226,11 +284,32 @@ function Sync-Bucket {
             $innerBucketLoc = Find-BucketDirectory $name
 
             $previousCommit = Invoke-Git -Path $bucketLoc -ArgumentList @('rev-parse', 'HEAD')
-            Invoke-Git -Path $bucketLoc -ArgumentList @('pull', '-q')
-            if ($Log) {
-                Invoke-GitLog -Path $bucketLoc -Name $name -CommitHash $previousCommit
+            $updatedCommit = $null
+            if ($LASTEXITCODE -ne 0) {
+                [void]$failedBuckets.Add($name)
+                Write-Host "'$name': Update failed." -ForegroundColor Red
+            } else {
+                Invoke-Git -Path $bucketLoc -ArgumentList @('pull', '-q') | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    [void]$failedBuckets.Add($name)
+                    Write-Host "'$name': Update failed." -ForegroundColor Red
+                } else {
+                    if ($Log) {
+                        Invoke-GitLog -Path $bucketLoc -Name $name -CommitHash $previousCommit
+                    }
+                    $updatedCommit = Invoke-Git -Path $bucketLoc -ArgumentList @('rev-parse', 'HEAD')
+                    if ($LASTEXITCODE -ne 0) {
+                        [void]$failedBuckets.Add($name)
+                        Write-Host "'$name': Update failed." -ForegroundColor Red
+                        $updatedCommit = $null
+                    } elseif ($previousCommit -ne $updatedCommit) {
+                        Write-Host "'$name': Updated." -ForegroundColor Green
+                    } else {
+                        Write-Host "'$name': Already up to date." -ForegroundColor DarkGray
+                    }
+                }
             }
-            if (get_config USE_SQLITE_CACHE) {
+            if ($previousCommit -and $updatedCommit -and (get_config USE_SQLITE_CACHE)) {
                 Invoke-Git -Path $bucketLoc -ArgumentList @('diff', '--name-status', $previousCommit) | ForEach-Object {
                     $status, $file = $_ -split '\s+', 2
                     $filePath = Join-Path $bucketLoc $file
@@ -256,9 +335,14 @@ function Sync-Bucket {
         Set-ScoopDB -Path $updatedFiles
         $removedFiles | Remove-ScoopDBItem
     }
+
+    if ($failedBuckets.Count -gt 0) {
+        abort "Failed to update bucket(s): $($failedBuckets -join ', ')"
+    }
 }
 
 function update($app, $global, $force = $false, $quiet = $false, $independent, $suggested, $use_cache = $true, $check_hash = $true) {
+    $install_app_name = $app
     $old_version = Select-CurrentVersion -AppName $app -Global:$global
     $old_manifest = installed_manifest $app $old_version $global
     $install = install_info $app $old_version $global
@@ -300,6 +384,14 @@ function update($app, $global, $force = $false, $quiet = $false, $independent, $
         error "No manifest available for '$app'."
         return
     }
+    if (!(test_version_chars $version)) {
+        abort "Manifest version '$version' is invalid."
+    }
+    $new_architecture = Get-SupportedArchitecture $manifest $architecture
+    if ($null -eq $new_architecture) {
+        error "'$app' doesn't support current architecture!"
+        return
+    }
 
     Write-Host "Updating '$app' ($old_version -> $version)"
 
@@ -310,91 +402,76 @@ function update($app, $global, $force = $false, $quiet = $false, $independent, $
     }
     #endregion Workaround for #2952
 
-    # region Workaround
-    # Workaround for https://github.com/ScoopInstaller/Scoop/issues/2220 until install is refactored
-    # Remove and replace whole region after proper fix
-    Write-Host 'Downloading new version'
-    if (Test-Aria2Enabled) {
-        Invoke-CachedAria2Download $app $version $manifest $architecture $cachedir $manifest.cookie $true $check_hash
-    } else {
-        $urls = script:url $manifest $architecture
+    $prepared_download_dir = Join-Path (basedir $global) ".update-$([guid]::NewGuid().ToString('N'))"
+    ensure $prepared_download_dir | Out-Null
+    try {
+        Write-Host 'Downloading new version'
+        $download_names = @(Invoke-ScoopDownload $app $version $manifest $bucket $new_architecture $prepared_download_dir $use_cache $check_hash)
+        $prepared_download = @{
+            directory = $prepared_download_dir
+            names     = $download_names
+            app       = $install_app_name
+            version   = $version
+            manifest  = $manifest
+            bucket    = $bucket
+            url       = $url
+        }
 
-        foreach ($url in $urls) {
-            Invoke-CachedDownload $app $version $url $null $manifest.cookie $true
-
-            if ($check_hash) {
-                $manifest_hash = hash_for_url $manifest $url $architecture
-                $source = cache_path $app $version $url
-                $ok, $err = check_hash $source $manifest_hash $(show_app $app $bucket)
-
-                if (!$ok) {
-                    error $err
-                    if (Test-Path $source) {
-                        # rm cached file
-                        Remove-Item -Force $source
-                    }
-                    if ($url.Contains('sourceforge.net')) {
-                        Write-Host -f yellow 'SourceForge.net is known for causing hash validation fails. Please try again before opening a ticket.'
-                    }
-                    abort $(new_issue_msg $app $bucket 'hash check failed')
+        if (!$independent) {
+            # Resolve dependencies from the manifest used for the prepared download.
+            $apps = @(Get-Dependency $app $new_architecture -Manifest $manifest) -ne $app
+            $apps.Where({ !(installed $_) }) | ForEach-Object {
+                install_app $_ $new_architecture $global $suggested $use_cache $check_hash
+                if (!(installed $_)) {
+                    abort "Couldn't install dependency '$_'."
                 }
             }
         }
-    }
-    # There is no need to check hash again while installing
-    $check_hash = $false
-    # endregion Workaround
 
-    $dir = versiondir $app $old_version $global
-    $persist_dir = persistdir $app $global
+        $dir = versiondir $app $old_version $global
+        $persist_dir = persistdir $app $global
 
-    Invoke-HookScript -HookType 'pre_uninstall' -Manifest $old_manifest -Arch $architecture
+        Invoke-HookScript -HookType 'pre_uninstall' -Manifest $old_manifest -Arch $architecture
 
-    Write-Host "Uninstalling '$app' ($old_version)"
-    Invoke-Installer -Path $dir -Manifest $old_manifest -ProcessorArchitecture $architecture -Global:$global -Uninstall
-    rm_shims $app $old_manifest $global $architecture
+        Write-Host "Uninstalling '$app' ($old_version)"
+        Invoke-Installer -Path $dir -Manifest $old_manifest -ProcessorArchitecture $architecture -Global:$global -Uninstall
+        rm_shims $app $old_manifest $global $architecture
 
-    # If a junction was used during install, that will have been used
-    # as the reference directory. Otherwise it will just be the version
-    # directory.
-    $refdir = unlink_current $dir
-    uninstall_psmodule $old_manifest $refdir $global
-    env_rm_path $old_manifest $refdir $global $architecture
-    env_rm $old_manifest $global $architecture
+        # If a junction was used during install, that will have been used
+        # as the reference directory. Otherwise it will just be the version
+        # directory.
+        $refdir = unlink_current $dir
+        uninstall_psmodule $old_manifest $refdir $global
+        env_rm_path $old_manifest $refdir $global $architecture
+        env_rm $old_manifest $global $architecture
 
-    if ($force -and ($old_version -eq $version)) {
-        if (!(Test-Path "$dir/../_$version.old")) {
-            Move-Item "$dir" "$dir/../_$version.old"
-        } else {
-            $i = 1
-            While (Test-Path "$dir/../_$version.old($i)") {
-                $i++
+        if ($force -and ($old_version -eq $version)) {
+            if (!(Test-Path "$dir/../_$version.old")) {
+                Move-Item "$dir" "$dir/../_$version.old"
+            } else {
+                $i = 1
+                While (Test-Path "$dir/../_$version.old($i)") {
+                    $i++
+                }
+                Move-Item "$dir" "$dir/../_$version.old($i)"
             }
-            Move-Item "$dir" "$dir/../_$version.old($i)"
         }
-    }
 
-    Invoke-HookScript -HookType 'post_uninstall' -Manifest $old_manifest -Arch $architecture
+        Invoke-HookScript -HookType 'post_uninstall' -Manifest $old_manifest -Arch $architecture
 
-    if ($bucket) {
-        # add bucket name it was installed from
-        $app = "$bucket/$app"
-    }
-    if ($install.url -and (!$pin_broken -or !$bucket)) {
-        # use the url of the install json if the application was installed through url
-        $app = $install.url
-    }
-
-    if ($independent) {
-        install_app $app $architecture $global $suggested $use_cache $check_hash
-    } else {
-        # Also add missing dependencies
-        $apps = @(Get-Dependency $app $architecture) -ne $app
-        $apps.Where({ !(installed $_) }) + $app | ForEach-Object { install_app $_ $architecture $global $suggested $use_cache $check_hash }
+        install_app $app $new_architecture $global $suggested $use_cache $check_hash $prepared_download
+    } finally {
+        if (Test-Path $prepared_download_dir) {
+            Remove-Item $prepared_download_dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
 if (-not ($apps -or $all)) {
+    if ($skip_update_repo) {
+        error 'scoop update: --skip-update-repo requires <app> or --all.'
+        exit 1
+    }
     if ($global) {
         error 'scoop update: --global is invalid when <app> is not specified.'
         exit 1
@@ -413,7 +490,7 @@ if (-not ($apps -or $all)) {
     }
 
     $outdated = @()
-    $updateScoop = $null -ne ($apps | Where-Object { $_ -eq 'scoop' }) -or (is_scoop_outdated)
+    $updateScoop = $null -ne ($apps | Where-Object { $_ -eq 'scoop' }) -or (!$skip_update_repo -and (is_scoop_outdated))
     $apps = $apps | Where-Object { $_ -ne 'scoop' }
     $apps_param = $apps
 

@@ -269,10 +269,15 @@ function Invoke-Git {
             }
             $env:HTTPS_PROXY = $proxy
             $env:HTTP_PROXY = $proxy
-            & $using:git @using:ArgumentList
+            $output = & $using:git @using:ArgumentList
+            [pscustomobject]@{
+                Output   = @($output)
+                ExitCode = $LASTEXITCODE
+            }
         }
-        $o = $j | Receive-Job -Wait -AutoRemoveJob
-        return $o
+        $result = $j | Receive-Job -Wait -AutoRemoveJob
+        $global:LASTEXITCODE = $result.ExitCode
+        return $result.Output
     }
 
     return & $git @ArgumentList

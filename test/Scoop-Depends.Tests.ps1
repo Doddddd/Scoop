@@ -91,5 +91,24 @@ Describe 'Package Dependencies' -Tag 'Scoop' {
             Mock Get-Manifest { 'test', @{ depends = 'anotherbucket/depends' }, 'bucket', $null }
             Get-Dependency -AppName 'bucket/test' -Architecture '32bit' | Should -Be @('anotherbucket/depends', 'bucket/test')
         }
+
+        It 'resolves a provided manifest without retrieving it again' {
+            $manifest = [pscustomobject]@{ depends = 'anotherbucket/depends' }
+            Mock Get-Manifest { throw 'The root manifest must not be retrieved.' }
+            Mock Get-Manifest { 'depends', @{}, 'anotherbucket', $null } -ParameterFilter { $app -eq 'anotherbucket/depends' }
+
+            Get-Dependency -AppName 'test' -Architecture '32bit' -Manifest $manifest | Should -Be @('anotherbucket/depends', 'test')
+
+            Should -Invoke Get-Manifest -Times 0 -Exactly -ParameterFilter { $app -eq 'test' }
+        }
+
+        It 'detects a circular dependency on the app with a provided manifest' {
+            $manifest = [pscustomobject]@{ depends = 'anotherbucket/depends' }
+            Mock Get-Manifest { 'depends', @{ depends = 'bucket/test' }, 'anotherbucket', $null } -ParameterFilter { $app -eq 'anotherbucket/depends' }
+            Mock Get-Manifest { 'test', @{}, 'bucket', $null } -ParameterFilter { $app -eq 'bucket/test' }
+            Mock abort { throw $msg }
+
+            { Get-Dependency -AppName 'test' -Architecture '32bit' -Manifest $manifest } | Should -Throw '*Circular dependency*'
+        }
     }
 }

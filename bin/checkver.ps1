@@ -19,6 +19,8 @@
     Update manifest to specific version.
 .PARAMETER ThrowError
     Throw error as exception instead of just printing it.
+.PARAMETER Completed
+    Optional reference set to true only after all checks complete (internal use).
 .EXAMPLE
     PS BUCKETROOT > .\bin\checkver.ps1
     Check all manifest inside default directory.
@@ -64,8 +66,12 @@ param(
     [Switch] $ForceUpdate,
     [Switch] $SkipUpdated,
     [String] $Version = '',
-    [Switch] $ThrowError
+    [Switch] $ThrowError,
+    [hashtable] $FailedApps,
+    [ref] $Completed
 )
+
+if ($Completed) { $Completed.Value = $false }
 
 . "$PSScriptRoot\..\lib\core.ps1"
 . "$PSScriptRoot\..\lib\autoupdate.ps1"
@@ -98,7 +104,12 @@ $Queue = @()
 $json = ''
 $files | ForEach-Object {
     $file = $_.FullName
+    if ($FailedApps) { [void]$FailedApps.Remove($file) }
     $json = parse_json $file
+    if (!$json) {
+        if ($FailedApps) { $FailedApps[$file] = [bool]$ForceUpdate }
+        return
+    }
     if ($json.checkver) {
         $Queue += , @($_.BaseName, $json, $file)
     }
@@ -165,6 +176,7 @@ $Queue | ForEach-Object {
 
         if ($inputGithubUrl -notmatch $githubUrlPattern) {
             error "$name checkver expects $fieldUsed to be a valid GitHub repository URL"
+            if ($FailedApps) { $FailedApps[$file] = [bool]$ForceUpdate }
             return
         }
 
@@ -266,14 +278,21 @@ $Queue | ForEach-Object {
         }
     }
 
-    $wc.Headers.Add('Referer', (strip_filename $url))
-    Register-ObjectEvent $wc downloadDataCompleted -ErrorAction Stop | Out-Null
-    $wc.DownloadDataAsync($url, $state)
-    $in_progress++
+    try {
+        $wc.Headers.Add('Referer', (strip_filename $url))
+        Register-ObjectEvent $wc downloadDataCompleted -ErrorAction Stop | Out-Null
+        $wc.DownloadDataAsync($url, $state)
+        $in_progress++
+    } catch {
+        if ($FailedApps) { $FailedApps[$file] = [bool]$ForceUpdate }
+        if ($ThrowError) { throw $_ }
+        error "$name $($_.Exception.Message)"
+    }
 }
 
 function next($er) {
-    Write-Host "$App`: " -NoNewline
+    if ($FailedApps) { $FailedApps[$file] = [bool]$ForceUpdate }
+    Write-Host "$app`: " -NoNewline
     Write-Host $er -ForegroundColor DarkRed
 }
 
@@ -300,165 +319,173 @@ while ($in_progress -gt 0) {
 
     $matchesHashtable = @{}
 
-    if (!$ver) {
-        if (!$regexp -and $replace) {
-            next "'replace' requires 're' or 'regex'"
-            continue
-        }
-        $err = $ev.SourceEventArgs.Error
-        if ($err) {
-            if (!$script) {
-                next "$($err.message)`r`nURL $url is not valid"
-                continue
-            } else {
-                # Run script despite URL download failure
-                Write-Host "$($err.message)`r`nURL $url is not valid. Falling back to checkver.script ..."
-            }
-        }
-
-        $page = $null
-        $source = $url
-
-        if ($url -and !$err) {
-            $ms = New-Object System.IO.MemoryStream
-            $ms.Write($result, 0, $result.Length)
-            $ms.Seek(0, 0) | Out-Null
-            if ($result[0] -eq 0x1F -and $result[1] -eq 0x8B) {
-                $ms = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Decompress)
-            }
-            $page = (New-Object System.IO.StreamReader($ms, (Get-Encoding $wc))).ReadToEnd()
-        }
-
-        if ($script) {
-            $page = Invoke-Command ([scriptblock]::Create($script -join "`r`n"))
-            $source = 'the output of script'
-        }
-
-        if ($null -eq $page) {
-            next "couldn't retrieve content from $source"
-            continue
-        }
-
-        if ($jsonpath) {
-            # Return only a single value if regex is absent
-            $noregex = [String]::IsNullOrEmpty($regexp)
-            # If reverse is ON and regex is ON,
-            # Then reverse would have no effect because regex handles reverse
-            # on its own
-            # So in this case we have to disable reverse
-            $ver = json_path $page $jsonpath $null ($reverse -and $noregex) $noregex
-            if (!$ver) {
-                $ver = json_path_legacy $page $jsonpath
-            }
-            if (!$ver) {
-                next "couldn't find '$jsonpath' in $source"
+    try {
+        if (!$ver) {
+            if (!$regexp -and $replace) {
+                next "'replace' requires 're' or 'regex'"
                 continue
             }
-        }
-
-        if ($xpath) {
-            $xml = [xml]$page
-            # Find all `significant namespace declarations` from the XML file
-            $nsList = $xml.SelectNodes("//namespace::*[not(. = ../../namespace::*)]")
-            # Then add them into the NamespaceManager
-            $nsmgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
-            $nsList | ForEach-Object {
-                if ($_.LocalName -eq 'xmlns') {
-                    $nsmgr.AddNamespace('ns', $_.Value)
-                    $xpath = $xpath -replace '/([^:/]+)((?=/)|(?=$))', '/ns:$1'
+            $err = $ev.SourceEventArgs.Error
+            if ($err) {
+                if (!$script) {
+                    next "$($err.message)`r`nURL $url is not valid"
+                    continue
                 } else {
-                    $nsmgr.AddNamespace($_.LocalName, $_.Value)
+                    # Run script despite URL download failure
+                    Write-Host "$($err.message)`r`nURL $url is not valid. Falling back to checkver.script ..."
                 }
             }
-            # Getting version from XML, using XPath
-            $ver = $xml.SelectSingleNode($xpath, $nsmgr).'#text'
-            if (!$ver) {
-                next "couldn't find '$($xpath -replace 'ns:', '')' in $source"
+
+            $page = $null
+            $source = $url
+
+            if ($url -and !$err) {
+                $ms = New-Object System.IO.MemoryStream
+                $ms.Write($result, 0, $result.Length)
+                $ms.Seek(0, 0) | Out-Null
+                if ($result[0] -eq 0x1F -and $result[1] -eq 0x8B) {
+                    $ms = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Decompress)
+                }
+                $page = (New-Object System.IO.StreamReader($ms, (Get-Encoding $wc))).ReadToEnd()
+            }
+
+            if ($script) {
+                $page = Invoke-Command ([scriptblock]::Create($script -join "`r`n"))
+                $source = 'the output of script'
+            }
+
+            if ($null -eq $page) {
+                next "couldn't retrieve content from $source"
                 continue
             }
-        }
 
-        if ($jsonpath -and $regexp) {
-            $page = $ver
-            $ver = ''
-        }
-
-        if ($xpath -and $regexp) {
-            $page = $ver
-            $ver = ''
-        }
-
-        if ($regexp) {
-            $re = New-Object System.Text.RegularExpressions.Regex($regexp)
-            if ($reverse) {
-                $match = $re.Matches($page) | Select-Object -Last 1
-            } else {
-                $match = $re.Matches($page) | Select-Object -First 1
-            }
-
-            if ($match -and $match.Success) {
-                $re.GetGroupNames() | ForEach-Object { $matchesHashtable.Add($_, $match.Groups[$_].Value) }
-                $ver = $matchesHashtable['1']
-                if ($replace) {
-                    $ver = $re.Replace($match.Value, $replace)
+            if ($jsonpath) {
+                # Return only a single value if regex is absent
+                $noregex = [String]::IsNullOrEmpty($regexp)
+                # If reverse is ON and regex is ON,
+                # Then reverse would have no effect because regex handles reverse
+                # on its own
+                # So in this case we have to disable reverse
+                $ver = json_path $page $jsonpath $null ($reverse -and $noregex) $noregex
+                if (!$ver) {
+                    $ver = json_path_legacy $page $jsonpath
                 }
                 if (!$ver) {
-                    $ver = $matchesHashtable['version']
+                    next "couldn't find '$jsonpath' in $source"
+                    continue
                 }
-            } else {
-                next "couldn't match '$regexp' in $source"
+            }
+
+            if ($xpath) {
+                $xml = [xml]$page
+                # Find all `significant namespace declarations` from the XML file
+                $nsList = $xml.SelectNodes("//namespace::*[not(. = ../../namespace::*)]")
+                # Then add them into the NamespaceManager
+                $nsmgr = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+                $nsList | ForEach-Object {
+                    if ($_.LocalName -eq 'xmlns') {
+                        $nsmgr.AddNamespace('ns', $_.Value)
+                        $xpath = $xpath -replace '/([^:/]+)((?=/)|(?=$))', '/ns:$1'
+                    } else {
+                        $nsmgr.AddNamespace($_.LocalName, $_.Value)
+                    }
+                }
+                # Getting version from XML, using XPath
+                $ver = $xml.SelectSingleNode($xpath, $nsmgr).'#text'
+                if (!$ver) {
+                    next "couldn't find '$($xpath -replace 'ns:', '')' in $source"
+                    continue
+                }
+            }
+
+            if ($jsonpath -and $regexp) {
+                $page = $ver
+                $ver = ''
+            }
+
+            if ($xpath -and $regexp) {
+                $page = $ver
+                $ver = ''
+            }
+
+            if ($regexp) {
+                $re = New-Object System.Text.RegularExpressions.Regex($regexp)
+                if ($reverse) {
+                    $match = $re.Matches($page) | Select-Object -Last 1
+                } else {
+                    $match = $re.Matches($page) | Select-Object -First 1
+                }
+
+                if ($match -and $match.Success) {
+                    $re.GetGroupNames() | ForEach-Object { $matchesHashtable.Add($_, $match.Groups[$_].Value) }
+                    $ver = $matchesHashtable['1']
+                    if ($replace) {
+                        $ver = $re.Replace($match.Value, $replace)
+                    }
+                    if (!$ver) {
+                        $ver = $matchesHashtable['version']
+                    }
+                } else {
+                    next "couldn't match '$regexp' in $source"
+                    continue
+                }
+            }
+
+            if (!$ver) {
+                next "couldn't find new version in $source"
                 continue
             }
         }
 
-        if (!$ver) {
-            next "couldn't find new version in $source"
+        # Don't let an invalid version reach the manifest
+        if (!(test_version_chars $ver)) {
+            next "invalid version '$ver'"
             continue
         }
-    }
 
-    # Don't let an invalid version reach the manifest
-    if (!(test_version_chars $ver)) {
-        next "invalid version '$ver'"
-        continue
-    }
+        # Skip actual only if versions are same and there is no -f
+        if (($ver -eq $expected_ver) -and !$ForceUpdate -and $SkipUpdated) { continue }
 
-    # Skip actual only if versions are same and there is no -f
-    if (($ver -eq $expected_ver) -and !$ForceUpdate -and $SkipUpdated) { continue }
+        Write-Host "$app`: " -NoNewline
 
-    Write-Host "$app`: " -NoNewline
-
-    # version hasn't changed (step over if forced update)
-    if ($ver -eq $expected_ver -and !$ForceUpdate) {
-        Write-Host $ver -ForegroundColor DarkGreen
-        continue
-    }
-
-    Write-Host $ver -ForegroundColor DarkRed -NoNewline
-    Write-Host " (scoop version is $expected_ver)" -NoNewline
-    $update_available = (Compare-Version -ReferenceVersion $ver -DifferenceVersion $expected_ver) -ne 0
-
-    if ($json.autoupdate -and $update_available) {
-        Write-Host ' autoupdate available' -ForegroundColor Cyan
-    } else {
-        Write-Host ''
-    }
-
-    # forcing an update implies updating, right?
-    if ($ForceUpdate) { $Update = $true }
-
-    if ($Update -and $json.autoupdate) {
-        if ($ForceUpdate) {
-            Write-Host 'Forcing autoupdate!' -ForegroundColor DarkMagenta
+        # version hasn't changed (step over if forced update)
+        if ($ver -eq $expected_ver -and !$ForceUpdate) {
+            Write-Host $ver -ForegroundColor DarkGreen
+            continue
         }
-        try {
-            Invoke-AutoUpdate $app $file $json $ver $matchesHashtable # 'autoupdate.ps1'
-        } catch {
-            if ($ThrowError) {
-                throw $_
-            } else {
-                error $_.Exception.Message
+
+        Write-Host $ver -ForegroundColor DarkRed -NoNewline
+        Write-Host " (scoop version is $expected_ver)" -NoNewline
+        $update_available = (Compare-Version -ReferenceVersion $ver -DifferenceVersion $expected_ver) -ne 0
+
+        if ($json.autoupdate -and $update_available) {
+            Write-Host ' autoupdate available' -ForegroundColor Cyan
+        } else {
+            Write-Host ''
+        }
+
+        # forcing an update implies updating, right?
+        if ($ForceUpdate) { $Update = $true }
+
+        if ($Update -and $json.autoupdate) {
+            if ($ForceUpdate) {
+                Write-Host 'Forcing autoupdate!' -ForegroundColor DarkMagenta
+            }
+            try {
+                Invoke-AutoUpdate $app $file $json $ver $matchesHashtable # 'autoupdate.ps1'
+            } catch {
+                if ($FailedApps) { $FailedApps[$file] = [bool]$ForceUpdate }
+                if ($ThrowError) {
+                    throw $_
+                } else {
+                    error $_.Exception.Message
+                }
             }
         }
+    } catch {
+        if ($ThrowError) { throw $_ }
+        next $_.Exception.Message
     }
 }
+
+if ($Completed) { $Completed.Value = $true }

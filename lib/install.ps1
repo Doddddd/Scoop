@@ -13,8 +13,15 @@ function test_version_chars($version) {
     return $false
 }
 
-function install_app($app, $architecture, $global, $suggested, $use_cache = $true, $check_hash = $true) {
-    $app, $manifest, $bucket, $url = Get-Manifest $app
+function install_app($app, $architecture, $global, $suggested, $use_cache = $true, $check_hash = $true, $prepared_download = $null) {
+    if ($prepared_download) {
+        $app = $prepared_download.app
+        $manifest = $prepared_download.manifest
+        $bucket = $prepared_download.bucket
+        $url = $prepared_download.url
+    } else {
+        $app, $manifest, $bucket, $url = Get-Manifest $app
+    }
 
     if (!$manifest) {
         abort "Couldn't find manifest for '$app'$(if ($bucket) { " from '$bucket' bucket" } elseif ($url) { " at '$url'" })."
@@ -28,7 +35,12 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
 
     $is_nightly = $version -eq 'nightly'
     if ($is_nightly) {
-        $version = nightly_version
+        if ($prepared_download -and $prepared_download.version) {
+            # Keep the version associated with the payload, even if preparation crossed midnight.
+            $version = $prepared_download.version
+        } else {
+            $version = nightly_version
+        }
         $check_hash = $false
     }
 
@@ -57,7 +69,14 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
     $original_dir = $dir # keep reference to real (not linked) directory
     $persist_dir = persistdir $app $global
 
-    $fname = Invoke-ScoopDownload $app $version $manifest $bucket $architecture $dir $use_cache $check_hash
+    if ($prepared_download) {
+        $fname = $prepared_download.names
+        foreach ($download_name in ($fname | Sort-Object -Unique)) {
+            Move-Item -LiteralPath (Join-Path $prepared_download.directory $download_name) -Destination $dir -Force -ErrorAction Stop
+        }
+    } else {
+        $fname = Invoke-ScoopDownload $app $version $manifest $bucket $architecture $dir $use_cache $check_hash
+    }
     Invoke-Extraction -Path $dir -Name $fname -Manifest $manifest -ProcessorArchitecture $architecture
     Invoke-HookScript -HookType 'pre_install' -Manifest $manifest -ProcessorArchitecture $architecture
 
@@ -77,7 +96,11 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
     Invoke-HookScript -HookType 'post_install' -Manifest $manifest -ProcessorArchitecture $architecture
 
     # save info for uninstall
-    save_installed_manifest $app $bucket $dir $url
+    if ($prepared_download) {
+        $manifest | ConvertToPrettyJson | Out-UTF8File (Join-Path $dir 'scoop-manifest.json')
+    } else {
+        save_installed_manifest $app $bucket $dir $url
+    }
     save_install_info @{ 'architecture' = $architecture; 'url' = $url; 'bucket' = $bucket } $dir
 
     if ($manifest.suggest) {

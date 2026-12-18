@@ -12,6 +12,86 @@ Describe 'appname_from_url' -Tag 'Scoop' {
     }
 }
 
+Describe 'install_app with prepared downloads' -Tag 'Scoop' {
+    BeforeAll {
+        . "$PSScriptRoot\..\lib\json.ps1"
+        . "$PSScriptRoot\..\lib\decompress.ps1"
+        . "$PSScriptRoot\..\lib\shortcuts.ps1"
+        . "$PSScriptRoot\..\lib\psmodules.ps1"
+    }
+
+    BeforeEach {
+        $testDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $installDir = Join-Path $testDir 'installed'
+        $downloadDir = Join-Path $testDir 'prepared'
+        New-Item $downloadDir -ItemType Directory -Force | Out-Null
+        $prepared = @{
+            app       = 'demo'
+            manifest  = [pscustomobject]@{ version = '2.0'; url = 'https://example.org/payload.bin'; hash = 'snapshot-hash' }
+            bucket    = $null
+            url       = 'https://example.invalid/demo.json'
+            directory = $downloadDir
+            names     = @('payload.bin')
+        }
+
+        Mock versiondir { $installDir }
+        Mock get_config { $false }
+        Mock ensure_install_dir_not_in_path {}
+        Mock link_current { param($versiondir) $versiondir }
+        Mock Invoke-Extraction {}
+        Mock save_installed_manifest { throw 'The prepared manifest must be used without fetching it again.' }
+        Mock save_install_info {}
+        Mock success {}
+    }
+
+    It 'stores the manifest used to prepare the payload without fetching it again' {
+        'prepared payload' | Set-Content (Join-Path $downloadDir 'payload.bin')
+
+        install_app 'demo' '64bit' $false @{} $true $true $prepared
+
+        $savedManifest = Get-Content (Join-Path $installDir 'scoop-manifest.json') -Raw | ConvertFrom-Json
+        $savedManifest.version | Should -Be '2.0'
+        $savedManifest.hash | Should -Be 'snapshot-hash'
+        Get-Content (Join-Path $installDir 'payload.bin') | Should -Be 'prepared payload'
+        Should -Invoke save_installed_manifest -Times 0
+        Should -Invoke success -Times 1
+    }
+
+    It 'keeps the prepared nightly version when installation crosses midnight' {
+        $prepared.manifest.version = 'nightly'
+        $prepared.version = 'nightly-20261218'
+        'prepared payload' | Set-Content (Join-Path $downloadDir 'payload.bin')
+        Mock nightly_version { 'nightly-20261219' }
+
+        install_app 'demo' '64bit' $false @{} $true $true $prepared
+
+        Should -Invoke nightly_version -Times 0 -Exactly
+        Should -Invoke versiondir -Times 1 -Exactly -ParameterFilter { $version -eq 'nightly-20261218' }
+        Should -Invoke success -Times 1 -Exactly -ParameterFilter { $msg -like '*nightly-20261218*' }
+    }
+
+    It 'stops before extraction and success when a prepared file cannot be moved' {
+        $ErrorActionPreference = 'Continue'
+
+        { install_app 'demo' '64bit' $false @{} $true $true $prepared } | Should -Throw
+
+        Should -Invoke Invoke-Extraction -Times 0
+        Should -Invoke success -Times 0
+        Join-Path $installDir 'scoop-manifest.json' | Should -Not -Exist
+    }
+
+    It 'moves a shared download filename once while preserving extraction names' {
+        $prepared.names = @('payload.bin', 'payload.bin')
+        'prepared payload' | Set-Content (Join-Path $downloadDir 'payload.bin')
+
+        install_app 'demo' '64bit' $false @{} $true $true $prepared
+
+        Get-Content (Join-Path $installDir 'payload.bin') | Should -Be 'prepared payload'
+        Should -Invoke Invoke-Extraction -Times 1 -Exactly -ParameterFilter { $Name.Count -eq 2 }
+        Should -Invoke success -Times 1 -Exactly
+    }
+}
+
 Describe 'env add and remove path' -Tag 'Scoop', 'Windows' {
     BeforeAll {
         # test data

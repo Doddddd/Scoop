@@ -64,6 +64,7 @@ param(
     [Switch] $ThrowError
 )
 
+. "$PSScriptRoot\..\lib\core.ps1"
 . "$PSScriptRoot\..\lib\manifest.ps1"
 . "$PSScriptRoot\..\lib\json.ps1"
 
@@ -113,6 +114,16 @@ function execute($cmd, [ScriptBlock] $onError) {
     }
 
     return $output
+}
+
+function update_manifests([String] $app, [Switch] $force_update) {
+    $completed = $false
+    & "$PSScriptRoot\checkver.ps1" -App $app -Dir $Dir -Update -ForceUpdate:$force_update -SkipUpdated:$SkipUpdated -ThrowError:$ThrowError -FailedApps $failedApps -Completed ([ref]$completed)
+    if (!$? -or !$completed) {
+        $message = "Checking or updating '$app' did not complete."
+        if ($ThrowError) { throw $message }
+        abort $message
+    }
 }
 
 function pull_requests($json, [String] $app, [String] $upstream, [String] $manifest, [String] $commitMessage) {
@@ -170,15 +181,41 @@ if ($Push) {
     execute "hub checkout $OriginBranch"
 } else {
     execute "hub pull upstream $OriginBranch"
-    execute "hub push origin $OriginBranch"
 }
 
-. "$PSScriptRoot\checkver.ps1" -App $App -Dir $Dir -Update -SkipUpdated:$SkipUpdated -ThrowError:$ThrowError
+$failedApps = @{}
+update_manifests $App
 if ($SpecialSnowflakes) {
     Write-Host "Forcing update on our special snowflakes: $($SpecialSnowflakes -join ',')" -ForegroundColor DarkCyan
     $SpecialSnowflakes -split ',' | ForEach-Object {
-        . "$PSScriptRoot\checkver.ps1" $_ -Dir $Dir -ForceUpdate -ThrowError:$ThrowError
+        update_manifests $_ -force_update
     }
+}
+
+while ($failedApps.Count -gt 0) {
+    $failedManifests = @($failedApps.Keys)
+    if ($ThrowError) {
+        throw "Failed to check or update manifest(s): $($failedManifests -join ', ')"
+    }
+    Write-Host "Failed to check or update $($failedManifests.Count) manifest(s): $($failedManifests -join ', ')" -ForegroundColor DarkRed
+    $answer = Read-Host 'Retry failed manifests? [Y/n]'
+    if ($answer -match '^(n|no)$') {
+        Write-Host 'Manifest update failures were not retried. No updates were pushed.' -ForegroundColor DarkRed
+        exit 1
+    }
+
+    $retryApps = @($failedApps.GetEnumerator() | ForEach-Object {
+        @{ Path = $_.Key; ForceUpdate = $_.Value }
+    })
+    $failedApps.Clear()
+
+    foreach ($retryApp in $retryApps) {
+        update_manifests $retryApp.Path -force_update:$retryApp.ForceUpdate
+    }
+}
+
+if (!$Push) {
+    execute "hub push origin $OriginBranch"
 }
 
 hub diff --name-only | ForEach-Object {

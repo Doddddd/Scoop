@@ -20,7 +20,11 @@ function Invoke-ScoopDownload ($app, $version, $manifest, $bucket, $architecture
             $fname = url_filename $url
 
             try {
-                Invoke-CachedDownload $app $version $url "$dir\$fname" $cookies $use_cache
+                if ($use_cache) {
+                    Invoke-CachedDownload $app $version $url $null $cookies $true
+                } else {
+                    Invoke-CachedDownload $app $version $url (Join-Path $dir $fname) $cookies $false
+                }
             } catch {
                 Write-Host -ForegroundColor DarkRed $_
                 error "URL $url is not valid"
@@ -29,7 +33,9 @@ function Invoke-ScoopDownload ($app, $version, $manifest, $bucket, $architecture
 
             if ($check_hash) {
                 $manifest_hash = hash_for_url $manifest $url $architecture
-                $ok, $err = check_hash "$dir\$fname" $manifest_hash $(show_app $app $bucket)
+                $source = if ($use_cache) { cache_path $app $version $url } else { Join-Path $dir $fname }
+                $target = if ($use_cache -and $dir -ne $cachedir) { Join-Path $dir $fname } else { $null }
+                $ok, $err = check_hash $source $manifest_hash $(show_app $app $bucket) $target
                 if (!$ok) {
                     error $err
                     $cached = cache_path $app $version $url
@@ -37,11 +43,16 @@ function Invoke-ScoopDownload ($app, $version, $manifest, $bucket, $architecture
                         # rm cached file
                         Remove-Item -Force $cached
                     }
+                    if (!$use_cache -and (Test-Path -LiteralPath (Join-Path $dir $fname))) {
+                        Remove-Item -LiteralPath (Join-Path $dir $fname) -Force
+                    }
                     if ($url.Contains('sourceforge.net')) {
                         Write-Host -ForegroundColor Yellow 'SourceForge.net is known for causing hash validation fails. Please try again before opening a ticket.'
                     }
                     abort $(new_issue_msg $app $bucket 'hash check failed')
                 }
+            } elseif ($use_cache -and $dir -ne $cachedir) {
+                Copy-Item (cache_path $app $version $url) (Join-Path $dir $fname) -ErrorAction Stop
             }
         }
     }
@@ -57,14 +68,14 @@ function Invoke-CachedDownload ($app, $version, $url, $to, $cookies = $null, $us
     if (!(Test-Path $cached) -or !$use_cache) {
         ensure $cachedir | Out-Null
         Start-Download $url "$cached.download" $cookies
-        Move-Item "$cached.download" $cached -Force
+        Move-Item "$cached.download" $cached -Force -ErrorAction Stop
     } else { Write-Host "Loading $(url_remote_filename $url) from cache" }
 
     if (!($null -eq $to)) {
         if ($use_cache) {
-            Copy-Item $cached $to
+            Copy-Item $cached $to -ErrorAction Stop
         } else {
-            Move-Item $cached $to -Force
+            Move-Item $cached $to -Force -ErrorAction Stop
         }
     }
 }
@@ -471,7 +482,7 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
             try {
                 foreach ($url in $urls) {
-                    Invoke-CachedDownload $app $version $url "$($data.$url.target)" $cookies $use_cache
+                    Invoke-CachedDownload $app $version $url $null $cookies $use_cache
                 }
             } catch {
                 Write-Host $_ -ForegroundColor DarkRed
@@ -499,9 +510,13 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
         }
 
         # run hash checks
+        $copy_to = $null
         if ($check_hash) {
             $manifest_hash = hash_for_url $manifest $url $architecture
-            $ok, $err = check_hash $data.$url.source $manifest_hash $(show_app $app $bucket)
+            if ($use_cache -and $dir -ne $cachedir) {
+                $copy_to = $data.$url.target
+            }
+            $ok, $err = check_hash $data.$url.source $manifest_hash $(show_app $app $bucket) $copy_to
             if (!$ok) {
                 error $err
                 if (Test-Path $data.$url.source) {
@@ -523,9 +538,11 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
         if (!($dir -eq $cachedir)) {
             if ($use_cache) {
-                Copy-Item $data.$url.source $data.$url.target
+                if (!$check_hash) {
+                    Copy-Item $data.$url.source $data.$url.target -ErrorAction Stop
+                }
             } else {
-                Move-Item $data.$url.source $data.$url.target -Force
+                Move-Item $data.$url.source $data.$url.target -Force -ErrorAction Stop
             }
         }
     }
@@ -725,22 +742,62 @@ function hash_for_url($manifest, $url, $arch) {
     @($hashes)[$index]
 }
 
-function check_hash($file, $hash, $app_name) {
+function check_hash($file, $hash, $app_name, $copy_to = $null) {
     # returns (ok, err)
+    $algorithm = 'sha256'
+    $expected = $null
     if (!$hash) {
-        warn "Warning: No hash in manifest. SHA256 for '$(fname $file)' is:`n    $((Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLower())"
+        $label = 'SHA256'
+    } else {
+        Write-Host "Checking hash of $([char]0x1b)[36m$(url_remote_filename $url)$([char]0x1b)[0m... " -NoNewline
+        $algorithm, $expected = get_hash $hash
+        if ($null -eq $algorithm) {
+            return $false, $expected
+        }
+        $label = $algorithm.ToUpperInvariant()
+    }
+
+    if ($copy_to) {
+        $hashAlgorithm = switch ($algorithm) {
+            'md5' { [System.Security.Cryptography.MD5]::Create() }
+            'sha1' { [System.Security.Cryptography.SHA1]::Create() }
+            'sha256' { [System.Security.Cryptography.SHA256]::Create() }
+            'sha512' { [System.Security.Cryptography.SHA512]::Create() }
+        }
+        $inputStream = $null
+        $outputStream = $null
+        try {
+            $inputStream = [System.IO.File]::OpenRead($file)
+            $outputStream = [System.IO.File]::Create($copy_to)
+            $buffer = New-Object byte[] 81920
+            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                [void]$hashAlgorithm.TransformBlock($buffer, 0, $read, $buffer, 0)
+                $outputStream.Write($buffer, 0, $read)
+            }
+            [void]$hashAlgorithm.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+            $actual = [System.BitConverter]::ToString($hashAlgorithm.Hash).Replace('-', '').ToLowerInvariant()
+        } catch {
+            if ($outputStream) {
+                $outputStream.Dispose()
+                $outputStream = $null
+                Remove-Item -LiteralPath $copy_to -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        } finally {
+            if ($outputStream) { $outputStream.Dispose() }
+            if ($inputStream) { $inputStream.Dispose() }
+            if ($hashAlgorithm) { $hashAlgorithm.Dispose() }
+        }
+    } else {
+        $actual = (Get-FileHash -Path $file -Algorithm $algorithm).Hash.ToLower()
+    }
+
+    if (!$hash) {
+        warn "Warning: No hash in manifest. $label for '$(fname $file)' is:`n    $actual"
         return $true, $null
     }
 
-    Write-Host "Checking hash of $([char]0x1b)[36m$(url_remote_filename $url)$([char]0x1b)[0m... " -NoNewline
-    $algorithm, $expected = get_hash $hash
-    if ($null -eq $algorithm) {
-        return $false, "Hash type '$algorithm' isn't supported."
-    }
-
-    $actual = (Get-FileHash -Path $file -Algorithm $algorithm).Hash.ToLower()
     $expected = $expected.ToLower()
-
     if ($actual -ne $expected) {
         $msg = "Hash check failed!`n"
         $msg += "App:         $app_name`n"
@@ -751,6 +808,9 @@ function check_hash($file, $hash, $app_name) {
         if ($expected -or $actual) {
             $msg += "Expected:    $expected`n"
             $msg += "Actual:      $actual"
+        }
+        if ($copy_to -and (Test-Path -LiteralPath $copy_to)) {
+            Remove-Item -LiteralPath $copy_to -Force -ErrorAction SilentlyContinue
         }
         return $false, $msg
     }

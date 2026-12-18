@@ -70,7 +70,7 @@
 #       Force apps updating to bucket's version.
 #
 # show_update_log: $true|$false
-#       Do not show changed commits on 'scoop update'
+#       Show changed commits on 'scoop update' (Default is $false)
 #
 # show_manifest: $true|$false
 #       Displays the manifest of every app that's about to

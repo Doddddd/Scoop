@@ -10,6 +10,8 @@ function Get-Dependency {
         List of resolved dependencies (internal use)
     .PARAMETER Unresolved
         List of unresolved dependencies (internal use)
+    .PARAMETER Manifest
+        Use an already resolved manifest for the app.
     .OUTPUTS
         [Object[]]
         List of app's dependencies
@@ -29,20 +31,29 @@ function Get-Dependency {
         [String[]]
         $Resolved = @(),
         [String[]]
-        $Unresolved = @()
+        $Unresolved = @(),
+        [PSObject]
+        $Manifest
     )
     process {
-        $AppName, $manifest, $bucket, $url = Get-Manifest $AppName
+        $appManifest = $Manifest
+        $bucket = $url = $null
+        if (!$appManifest) {
+            $AppName, $appManifest, $bucket, $url = Get-Manifest $AppName
+        }
+        if ($Unresolved -contains $AppName) {
+            abort "Circular dependency detected: '$($Unresolved[-1])' -> '$AppName'."
+        }
         $Unresolved += $AppName
 
-        if (!$manifest) {
+        if (!$appManifest) {
             if (((Get-LocalBucket) -notcontains $bucket) -and $bucket) {
                 warn "Bucket '$bucket' not added. Add it with $(if($bucket -in (known_buckets)) { "'scoop bucket add $bucket' or " })'scoop bucket add $bucket <repo>'."
             }
             abort "Couldn't find manifest for '$AppName'$(if($bucket) { " from '$bucket' bucket" } elseif($url) { " at '$url'" })."
         }
 
-        $deps = @(Get-InstallationHelper $manifest $Architecture) + @($manifest.depends) | Select-Object -Unique
+        $deps = @(Get-InstallationHelper $appManifest $Architecture) + @($appManifest.depends) | Select-Object -Unique
 
         foreach ($dep in $deps) {
             if ($Resolved -notcontains $dep) {
