@@ -6,15 +6,23 @@ function nightly_version($quiet = $false) {
 }
 
 function test_version_chars($version) {
-    # keep the regex semantically synced with the one in schema.json
-    if ($version -match '^[A-Za-z0-9_.+\-]+\z') {
-        return $true
-    }
-    return $false
+    # Windows strips trailing dots. A version must identify its own directory,
+    # never the app root, its parent, or the active junction.
+    return $version -is [string] -and $version -ne 'current' -and
+        $version -match '^[A-Za-z0-9_.+-]*[A-Za-z0-9_+-]\z'
 }
 
-function install_app($app, $architecture, $global, $suggested, $use_cache = $true, $check_hash = $true) {
-    $app, $manifest, $bucket, $url = Get-Manifest $app
+function install_app($app, $architecture, $global, $suggested, $use_cache = $true, $check_hash = $true, $update_context = $null) {
+    if ($update_context) {
+        # Use exactly the manifest that selected the dependencies and cached
+        # payload, even when the source URL changes during the update.
+        $app = $update_context.app
+        $manifest = $update_context.manifest
+        $bucket = $update_context.bucket
+        $url = $update_context.url
+    } else {
+        $app, $manifest, $bucket, $url = Get-Manifest $app
+    }
 
     if (!$manifest) {
         abort "Couldn't find manifest for '$app'$(if ($bucket) { " from '$bucket' bucket" } elseif ($url) { " at '$url'" })."
@@ -28,8 +36,17 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
 
     $is_nightly = $version -eq 'nightly'
     if ($is_nightly) {
-        $version = nightly_version
+        if ($update_context -and $update_context.version) {
+            # Use the version resolved for the cached payload, even across midnight.
+            $version = $update_context.version
+        } else {
+            $version = nightly_version
+        }
         $check_hash = $false
+    }
+
+    if ($update_context -and $update_context.version -ne $version) {
+        abort "Manifest version for '$app' changed during update. Please try again."
     }
 
     $architecture = Get-SupportedArchitecture $manifest $architecture
@@ -53,6 +70,11 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
     }
     Write-Output "Installing '$app' ($version) [$architecture]$(if ($bucket) { " from '$bucket' bucket" } elseif ($url -like (usermanifestsdir) + '\*') { ' from generated manifest' } else { " from '$url'" })"
 
+    if ($update_context) {
+        # During an update, stop on installation errors before replacing current.
+        $ErrorActionPreference = 'Stop'
+        $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 100
+    }
     $dir = ensure (versiondir $app $version $global)
     $original_dir = $dir # keep reference to real (not linked) directory
     $persist_dir = persistdir $app $global
@@ -63,6 +85,25 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
 
     Invoke-Installer -Path $dir -Name $fname -Manifest $manifest -ProcessorArchitecture $architecture -AppName $app -Global:$global
     ensure_install_dir_not_in_path $dir $global
+    if (!(Test-Path -LiteralPath $dir -PathType Container)) {
+        abort "Installation directory '$dir' no longer exists."
+    }
+    if ($update_context) {
+        $manifestJson | Out-UTF8File (Join-Path $dir 'scoop-manifest.json')
+        $update_context.prepared = $true
+    }
+    if ($update_context -and $update_context.old_manifest) {
+        # Retire old integration only after the new installer has succeeded.
+        $old_manifest = $update_context.old_manifest
+        $old_directory = $update_context.old_directory
+        $old_architecture = $update_context.old_architecture
+        $old_reference = if (get_config NO_JUNCTION) { $old_directory } else { Join-Path (Split-Path $old_directory) 'current' }
+        rm_shims $app $old_manifest $global $old_architecture
+        rm_startmenu_shortcuts $old_manifest $global $old_architecture
+        uninstall_psmodule $old_manifest $old_reference $global
+        env_rm_path $old_manifest $old_reference $global $old_architecture
+        env_rm $old_manifest $global $old_architecture
+    }
     $dir = link_current $dir
     create_shims $manifest $dir $global $architecture
     create_startmenu_shortcuts $manifest $dir $global $architecture
@@ -77,7 +118,7 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
     Invoke-HookScript -HookType 'post_install' -Manifest $manifest -ProcessorArchitecture $architecture
 
     # save info for uninstall
-    save_installed_manifest $app $bucket $dir $url
+    if (!$update_context) { save_installed_manifest $app $bucket $dir $url }
     save_install_info @{ 'architecture' = $architecture; 'url' = $url; 'bucket' = $bucket } $dir
 
     if ($manifest.suggest) {
@@ -301,7 +342,7 @@ function ensure_install_dir_not_in_path($dir, $global) {
     }
 }
 
-function find_dir_or_subdir($path, $dir) {
+function find_dir_or_subdir([string]$path, $dir) {
     $dir = $dir.trimend('\')
     $fixed = @()
     $removed = @()

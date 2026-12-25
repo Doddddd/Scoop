@@ -10,6 +10,8 @@ function Get-Dependency {
         List of resolved dependencies (internal use)
     .PARAMETER Unresolved
         List of unresolved dependencies (internal use)
+    .PARAMETER Manifest
+        Already resolved root manifest. AppName must be its qualified identity.
     .OUTPUTS
         [Object[]]
         List of app's dependencies
@@ -29,40 +31,41 @@ function Get-Dependency {
         [String[]]
         $Resolved = @(),
         [String[]]
-        $Unresolved = @()
+        $Unresolved = @(),
+        [PSObject]
+        $Manifest
     )
     process {
-        $AppName, $manifest, $bucket, $url = Get-Manifest $AppName
-        $Unresolved += $AppName
+        if ($Manifest) {
+            $appManifest = $Manifest
+            $dependencyId = $AppName
+        } else {
+            $AppName, $appManifest, $bucket, $url = Get-Manifest $AppName
+            # Different buckets can legitimately contain apps with the same name.
+            $dependencyId = if ($bucket) { "$bucket/$AppName" } elseif ($url) { $url } else { $AppName }
+        }
+        if ($Unresolved -contains $dependencyId) {
+            abort "Circular dependency detected: '$($Unresolved[-1])' -> '$dependencyId'."
+        }
+        $Unresolved += $dependencyId
 
-        if (!$manifest) {
+        if (!$appManifest) {
             if (((Get-LocalBucket) -notcontains $bucket) -and $bucket) {
                 warn "Bucket '$bucket' not added. Add it with $(if($bucket -in (known_buckets)) { "'scoop bucket add $bucket' or " })'scoop bucket add $bucket <repo>'."
             }
             abort "Couldn't find manifest for '$AppName'$(if($bucket) { " from '$bucket' bucket" } elseif($url) { " at '$url'" })."
         }
 
-        $deps = @(Get-InstallationHelper $manifest $Architecture) + @($manifest.depends) | Select-Object -Unique
+        $deps = @(Get-InstallationHelper $appManifest $Architecture) + @($appManifest.depends) | Select-Object -Unique
 
         foreach ($dep in $deps) {
             if ($Resolved -notcontains $dep) {
-                if ($Unresolved -contains $dep) {
-                    abort "Circular dependency detected: '$AppName' -> '$dep'."
-                }
                 $Resolved, $Unresolved = Get-Dependency $dep $Architecture -Resolved $Resolved -Unresolved $Unresolved
             }
         }
 
-        $Unresolved = $Unresolved -ne $AppName
-        if ($bucket) {
-            $Resolved += "$bucket/$AppName"
-        } else {
-            if ($url) {
-                $Resolved += $url
-            } else {
-                $Resolved += $AppName
-            }
-        }
+        $Unresolved = $Unresolved -ne $dependencyId
+        $Resolved += $dependencyId
         if ($Unresolved.Length -eq 0) {
             return $Resolved
         } else {

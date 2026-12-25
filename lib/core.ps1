@@ -132,9 +132,8 @@ function set_config {
 
     $name = $name.ToLowerInvariant()
 
-    if ($null -eq $scoopConfig -or $scoopConfig.Count -eq 0) {
+    if (!(Test-Path -LiteralPath $configFile)) {
         ensure (Split-Path -Path $configFile) | Out-Null
-        $scoopConfig = New-Object -TypeName PSObject
     }
 
     if ($value -eq [bool]::TrueString -or $value -eq [bool]::FalseString) {
@@ -269,10 +268,19 @@ function Invoke-Git {
             }
             $env:HTTPS_PROXY = $proxy
             $env:HTTP_PROXY = $proxy
-            & $using:git @using:ArgumentList
+            $output = & $using:git @using:ArgumentList
+            [pscustomobject]@{
+                Output   = @($output)
+                ExitCode = $LASTEXITCODE
+            }
         }
-        $o = $j | Receive-Job -Wait -AutoRemoveJob
-        return $o
+        $result = $j | Receive-Job -Wait -AutoRemoveJob
+        if ($null -eq $result.ExitCode) {
+            $global:LASTEXITCODE = 1
+            return
+        }
+        $global:LASTEXITCODE = $result.ExitCode
+        return $result.Output
     }
 
     return & $git @ArgumentList
@@ -386,20 +394,16 @@ function persistdir($app, $global) { "$(basedir $global)\persist\$app" }
 function usermanifestsdir { "$(basedir)\workspace" }
 function usermanifest($app) { "$(usermanifestsdir)\$app.json" }
 function cache_path($app, $version, $url) {
-    $underscoredUrl = $url -replace '[^\w\.\-]+', '_'
-    $filePath = Join-Path $cachedir "$app#$version#$underscoredUrl"
-
-    # NOTE: Scoop cache files migration. Remove this 6 months after the feature ships.
-    if (Test-Path $filePath) {
-        return $filePath
-    }
-
+    # A forced refresh must resolve to the same path before and after removal.
     $urlStream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes($url))
-    $sha = (Get-FileHash -Algorithm SHA256 -InputStream $urlStream).Hash.ToLower().Substring(0, 7)
-    $extension = [System.IO.Path]::GetExtension($url)
-    $filePath = $filePath -replace "$underscoredUrl", "$sha$extension"
-
-    return $filePath
+    try {
+        $sha = (Get-FileHash -Algorithm SHA256 -InputStream $urlStream).Hash.ToLowerInvariant().Substring(0, 7)
+    } finally {
+        $urlStream.Dispose()
+    }
+    $filename = (($url -split '#/')[-1] -split '[?#]')[0]
+    $extension = [System.IO.Path]::GetExtension($filename)
+    return Join-Path $cachedir "$app#$version#$sha$extension"
 }
 
 # apps
@@ -416,8 +420,8 @@ function installed($app, [Nullable[bool]]$global) {
 }
 function installed_apps($global) {
     $dir = appsdir $global
-    if (Test-Path $dir) {
-        Get-ChildItem $dir | Where-Object { $_.psiscontainer -and $_.name -ne 'scoop' } | ForEach-Object { $_.name }
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.name -ne 'scoop' } | ForEach-Object { $_.name }
     }
 }
 
@@ -581,7 +585,8 @@ function app_status($app, $global) {
     }
 
     $manifest = manifest $app $install_info.bucket $install_info.url
-    $status.removed = (!$manifest)
+    $status.manifest = $manifest
+    $status.removed = !$manifest.version
     if ($manifest.version) {
         $status.latest_version = $manifest.version
     }
@@ -620,10 +625,10 @@ function strip_ext($fname) { $fname -replace '\.[^\.]*$', '' }
 function strip_filename($path) { $path -replace [regex]::escape((fname $path)) }
 function strip_fragment($url) { $url -replace (New-Object uri $url).fragment }
 function ensure($dir) {
-    if (!(Test-Path -Path $dir)) {
+    if (!(Test-Path -LiteralPath $dir)) {
         New-Item -Path $dir -ItemType Directory | Out-Null
     }
-    Convert-Path -Path $dir
+    Convert-Path -LiteralPath $dir
 }
 function Get-AbsolutePath {
     <#
@@ -1226,7 +1231,7 @@ function pluralize($count, $singular, $plural) {
 
 # convert list of apps to list of ($app, $global) tuples
 function applist($apps, $global) {
-    if (!$apps) { return @() }
+    if (!$apps) { return , @() }
     return , @($apps | ForEach-Object { , @($_, $global) })
 }
 
@@ -1236,6 +1241,32 @@ function parse_app([string]$app) {
     } else {
         return $app, $null, $null
     }
+}
+
+# Update and cleanup operate on installed names, not manifest references.
+function Test-ScoopAppTarget([string]$Target) {
+    return $Target -ne 'scoop' -and $Target -match '^[\w.+-]*[\w+-]\z'
+}
+
+function Resolve-InstalledAppTargets([string[]]$Targets, [switch]$Global) {
+    if ($Targets.Count -eq 0) {
+        $apps = installed_apps $Global | Where-Object { Test-ScoopAppTarget $_ }
+        return applist $apps ([bool]$Global)
+    }
+
+    # Validate the entire selection before changing any app. Windows names
+    # are case-insensitive, but the caller's order matters for updates.
+    $seen = @{}
+    $apps = foreach ($target in $Targets) {
+        if ($seen.ContainsKey($target)) { continue }
+        if (!(installed $target $Global)) {
+            $scope = if ($Global) { 'globally' } else { 'locally' }
+            abort "'$target' isn't installed $scope."
+        }
+        $seen[$target] = $true
+        $target
+    }
+    return applist $apps ([bool]$Global)
 }
 
 function show_app($app, $bucket, $version) {
@@ -1254,8 +1285,31 @@ function is_scoop_outdated() {
         $expireHour = (New-TimeSpan (get_config LAST_UPDATE) $now).TotalHours
         return ($expireHour -ge 3)
     } catch {
-        # If not System.DateTime
-        set_config LAST_UPDATE ($now.ToString('o')) | Out-Null
+        # Only a successful refresh of all buckets should advance LAST_UPDATE.
+        return $true
+    }
+}
+
+function Test-ScoopSelfUpdateDue([string]$Mode = 'all') {
+    if ([string](get_config SCOOP_AUTO_UPDATE $false) -eq 'true') {
+        return $true
+    }
+    if ($Mode -ne 'all') {
+        return $false
+    }
+
+    $now = [System.DateTime]::Now
+    $lastScoopUpdate = get_config LAST_SCOOP_UPDATE
+    if ($null -eq $lastScoopUpdate) {
+        return $true
+    }
+    try {
+        if ($lastScoopUpdate -isnot [System.DateTime]) {
+            $lastScoopUpdate = [System.DateTime]::Parse("$lastScoopUpdate")
+        }
+        $elapsedDays = (New-TimeSpan $lastScoopUpdate $now).TotalDays
+        return ($elapsedDays -ge 7)
+    } catch {
         return $true
     }
 }
@@ -1269,7 +1323,7 @@ function Test-ScoopCoreOnHold() {
     if ([System.DateTime]::TryParse($hold_update_until, $null, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$parsed_date)) {
         if ((New-TimeSpan $parsed_date).TotalSeconds -lt 0) {
             warn "Skipping self-update of Scoop Core until $($parsed_date.ToLocalTime())..."
-            warn "If you want to update Scoop Core immediately, use 'scoop unhold scoop; scoop update'."
+            warn "To allow scheduled self-updates again, run 'scoop unhold scoop'."
             return $true
         } else {
             warn 'Self-update of Scoop Core is enabled again!'
@@ -1370,6 +1424,8 @@ if ($pathExpected) {
     }
 }
 $scoopConfig = load_cfg $configFile
+# Keep one object for successive set_config calls even on first run.
+if ($null -eq $scoopConfig) { $scoopConfig = [PSCustomObject]@{} }
 
 # Scoop root directory
 $scoopdir = $env:SCOOP, (get_config ROOT_PATH), "$PSScriptRoot\..\..\..\..", "$([System.Environment]::GetFolderPath('UserProfile'))\scoop" | Where-Object { $_ } | Select-Object -First 1 | Get-AbsolutePath

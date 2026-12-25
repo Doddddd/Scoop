@@ -76,6 +76,9 @@ $apps | ForEach-Object {
 
     $install = install_info $app $version $global
     $architecture = $install.architecture
+    if (get_config NO_JUNCTION) {
+        $marker = Get-Item -LiteralPath "$original_dir\scoop-install.json" -ErrorAction Stop
+    }
 
     $dir = link_current $dir
     create_shims $manifest $dir $global $architecture
@@ -89,6 +92,12 @@ $apps | ForEach-Object {
     unlink_persist_data $manifest $original_dir
     persist_data $manifest $original_dir $persist_dir
     persist_permission $manifest $global
+
+    # Without a current junction, Select-CurrentVersion uses the install
+    # timestamp. Keep cleanup from deleting an older version just activated.
+    if (get_config NO_JUNCTION) {
+        $marker.LastWriteTimeUtc = [DateTime]::UtcNow
+    }
 }
 
 exit 0

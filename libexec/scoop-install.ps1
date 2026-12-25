@@ -24,7 +24,7 @@
 #   -i, --independent               Don't install dependencies automatically
 #   -k, --no-cache                  Don't use the download cache
 #   -s, --skip-hash-check           Skip hash validation (use with caution!)
-#   -u, --no-update-scoop           Don't update Scoop before installing if it's outdated
+#   -u, --no-update-scoop           Skip the automatic bucket refresh
 #   -a, --arch <32bit|64bit|arm64>  Use the specified architecture, if the app supports it
 
 . "$PSScriptRoot\..\lib\getopt.ps1"
@@ -63,13 +63,7 @@ if ($global -and !(is_admin)) {
     abort 'ERROR: you need admin rights to install global apps'
 }
 
-if (is_scoop_outdated) {
-    if ($opt.u -or $opt.'no-update-scoop') {
-        warn "Scoop is out of date."
-    } else {
-        & "$PSScriptRoot\scoop-update.ps1"
-    }
-}
+Update-ScoopBucketsIfOutdated -Skip:($opt.u -or $opt.'no-update-scoop')
 
 ensure_none_failed $apps
 
@@ -80,7 +74,7 @@ if ($apps.length -eq 1) {
     }
     $curVersion = Select-CurrentVersion -AppName $app -Global:$global
     if ($null -eq $version -and $curVersion) {
-        warn "'$app' ($curVersion) is already installed.`nUse 'scoop update $app$(if ($global) { ' --global' })' to install a new version."
+        warn "'$app' ($curVersion) is already installed.`nUse 'scoop update app $app$(if ($global) { ' --global' })' to install a new version."
         exit 0
     }
 }
@@ -103,7 +97,7 @@ $specific_versions_paths = $specific_versions | ForEach-Object {
     $spec = $_
     $app, $bucket, $version = parse_app $spec
     if (installed_manifest $app $version) {
-        warn "'$app' ($version) is already installed.`nUse 'scoop update $app$(if ($global) { ' --global' })' to install a new version."
+        warn "'$app' ($version) is already installed.`nUse 'scoop update app $app$(if ($global) { ' --global' })' to install a new version."
         $resolved += $spec
         continue
     }

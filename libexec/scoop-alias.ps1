@@ -11,7 +11,7 @@
 # e.g.,
 #
 #     scoop alias add rm 'scoop uninstall $args[0]' 'Uninstall an app'
-#     scoop alias add upgrade 'scoop update *' 'Update all apps, just like "brew" or "apt"'
+#     scoop alias add upgrade 'scoop update app' 'Update all apps, just like "brew" or "apt"'
 #
 # To remove an alias:
 #

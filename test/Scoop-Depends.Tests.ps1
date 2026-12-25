@@ -91,5 +91,22 @@ Describe 'Package Dependencies' -Tag 'Scoop' {
             Mock Get-Manifest { 'test', @{ depends = 'anotherbucket/depends' }, 'bucket', $null }
             Get-Dependency -AppName 'bucket/test' -Architecture '32bit' | Should -Be @('anotherbucket/depends', 'bucket/test')
         }
+
+        It 'does not mistake apps with the same name from different buckets for a cycle' {
+            Mock Get-Manifest { 'test', @{ depends = 'anotherbucket/test' }, 'bucket', $null } -ParameterFilter { $app -eq 'bucket/test' }
+            Mock Get-Manifest { 'test', @{}, 'anotherbucket', $null } -ParameterFilter { $app -eq 'anotherbucket/test' }
+            Mock abort { throw $msg }
+
+            Get-Dependency -AppName 'bucket/test' -Architecture '32bit' | Should -Be @('anotherbucket/test', 'bucket/test')
+        }
+
+        It 'detects a cycle through an unqualified alias of an app in the same bucket' {
+            Mock Get-Manifest { 'test', @{ depends = 'anotherbucket/depends' }, 'bucket', $null } -ParameterFilter { $app -eq 'bucket/test' }
+            Mock Get-Manifest { 'depends', @{ depends = 'test' }, 'anotherbucket', $null } -ParameterFilter { $app -eq 'anotherbucket/depends' }
+            Mock Get-Manifest { 'test', @{}, 'bucket', $null } -ParameterFilter { $app -eq 'test' }
+            Mock abort { throw $msg }
+
+            { Get-Dependency -AppName 'bucket/test' -Architecture '32bit' } | Should -Throw '*Circular dependency*'
+        }
     }
 }

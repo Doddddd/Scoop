@@ -40,7 +40,7 @@ function getopt([String[]]$argv, [String]$shortopts, [String[]]$longopts) {
         } elseif ($arg.StartsWith('--')) {
             $name = $arg.Substring(2)
 
-            $longopt = $longopts | Where-Object { $_ -match "^$name=?$" }
+            $longopt = $longopts | Where-Object { $_ -eq $name -or $_ -eq "$name=" }
 
             if ($longopt) {
                 if ($longopt.EndsWith('=')) {

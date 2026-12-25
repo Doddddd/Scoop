@@ -54,6 +54,11 @@ Describe 'getopt' -Tag 'Scoop' {
         $opt.a | Should -Be '32bit'
     }
 
+    It 'rejects pattern-like long options instead of applying the default action' {
+        $null, $null, $err = getopt '--g.*' 'g' 'global'
+        $err | Should -Be 'Option --g.* not recognized.'
+    }
+
     It 'handles regex characters' {
         $a = '-?'
         { $opt, $rem, $err = getopt $a 'ga:' 'global' 'arch=' } | Should -Not -Throw

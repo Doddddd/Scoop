@@ -25,7 +25,7 @@
 #                             for analysis (and future retrieval). This requires you to configure
 #                             your virustotal_api_key.
 #   -n, --no-depends          By default, all dependencies are checked too. This flag avoids it.
-#   -u, --no-update-scoop     Don't update Scoop before checking if it's outdated
+#   -u, --no-update-scoop     Skip the automatic bucket refresh
 #   -p, --passthru            Return reports as objects
 
 . "$PSScriptRoot\..\lib\getopt.ps1"
@@ -41,13 +41,7 @@ $all = $apps -eq '*' -or $opt.a -or $opt.all
 if (!$apps -and !$all) { my_usage; exit 1 }
 $architecture = Get-DefaultArchitecture
 
-if (is_scoop_outdated) {
-    if ($opt.u -or $opt.'no-update-scoop') {
-        warn 'Scoop is out of date.'
-    } else {
-        & "$PSScriptRoot\scoop-update.ps1"
-    }
-}
+Update-ScoopBucketsIfOutdated -Skip:($opt.u -or $opt.'no-update-scoop')
 
 if ($all) {
     $apps = (installed_apps $false) + (installed_apps $true)

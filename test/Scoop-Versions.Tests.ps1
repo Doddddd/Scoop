@@ -3,6 +3,28 @@ BeforeAll {
     . "$PSScriptRoot\..\lib\versions.ps1"
 }
 
+Describe 'Select-CurrentVersion' -Tag 'Scoop', 'Windows' {
+    BeforeAll {
+        . "$PSScriptRoot\..\lib\core.ps1"
+        . "$PSScriptRoot\..\lib\manifest.ps1"
+    }
+
+    It 'uses the active junction even if its manifest names a different directory' {
+        $scoopdir = $TestDrive
+        $scoopConfig = [pscustomobject]@{}
+        $active = versiondir 'demo' '1.0' $false
+        $current = versiondir 'demo' 'current' $false
+        New-Item $active -ItemType Directory -Force | Out-Null
+        '{"version":"2.0"}' | Set-Content (Join-Path $active 'scoop-manifest.json')
+        New-Item $current -ItemType Junction -Value $active | Out-Null
+        try {
+            Select-CurrentVersion 'demo' | Should -Be '1.0'
+        } finally {
+            [IO.Directory]::Delete($current)
+        }
+    }
+}
+
 Describe 'versions comparison' -Tag 'Scoop' {
     Context 'semver compliant versions' {
         It 'handles major.minor.patch progressing' {

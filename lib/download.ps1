@@ -20,7 +20,11 @@ function Invoke-ScoopDownload ($app, $version, $manifest, $bucket, $architecture
             $fname = url_filename $url
 
             try {
-                Invoke-CachedDownload $app $version $url "$dir\$fname" $cookies $use_cache
+                if ($use_cache -or $dir -eq $cachedir) {
+                    Invoke-CachedDownload $app $version $url $null $cookies $use_cache
+                } else {
+                    Invoke-CachedDownload $app $version $url (Join-Path $dir $fname) $cookies $false
+                }
             } catch {
                 Write-Host -ForegroundColor DarkRed $_
                 error "URL $url is not valid"
@@ -29,19 +33,21 @@ function Invoke-ScoopDownload ($app, $version, $manifest, $bucket, $architecture
 
             if ($check_hash) {
                 $manifest_hash = hash_for_url $manifest $url $architecture
-                $ok, $err = check_hash "$dir\$fname" $manifest_hash $(show_app $app $bucket)
+                $source = if ($use_cache -or $dir -eq $cachedir) { cache_path $app $version $url } else { Join-Path $dir $fname }
+                $target = if ($use_cache -and $dir -ne $cachedir) { Join-Path $dir $fname } else { $null }
+                $ok, $err = check_hash $source $manifest_hash $(show_app $app $bucket) $target
                 if (!$ok) {
                     error $err
-                    $cached = cache_path $app $version $url
-                    if (Test-Path $cached) {
-                        # rm cached file
-                        Remove-Item -Force $cached
+                    if (Test-Path -LiteralPath $source) {
+                        Remove-Item -LiteralPath $source -Force
                     }
                     if ($url.Contains('sourceforge.net')) {
                         Write-Host -ForegroundColor Yellow 'SourceForge.net is known for causing hash validation fails. Please try again before opening a ticket.'
                     }
                     abort $(new_issue_msg $app $bucket 'hash check failed')
                 }
+            } elseif ($use_cache -and $dir -ne $cachedir) {
+                Copy-Item -LiteralPath (cache_path $app $version $url) -Destination (Join-Path $dir $fname) -ErrorAction Stop
             }
         }
     }
@@ -54,17 +60,19 @@ function Invoke-ScoopDownload ($app, $version, $manifest, $bucket, $architecture
 function Invoke-CachedDownload ($app, $version, $url, $to, $cookies = $null, $use_cache = $true) {
     $cached = cache_path $app $version $url
 
-    if (!(Test-Path $cached) -or !$use_cache) {
+    $controls = "$cached.aria2", "$cached.aria2__temp"
+    if (!$use_cache -or !(Test-Path -LiteralPath $cached) -or (Test-Path -LiteralPath $controls) -contains $true) {
         ensure $cachedir | Out-Null
         Start-Download $url "$cached.download" $cookies
-        Move-Item "$cached.download" $cached -Force
+        Move-Item -LiteralPath "$cached.download" -Destination $cached -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $controls -Force -ErrorAction SilentlyContinue
     } else { Write-Host "Loading $(url_remote_filename $url) from cache" }
 
     if (!($null -eq $to)) {
         if ($use_cache) {
-            Copy-Item $cached $to
+            Copy-Item -LiteralPath $cached -Destination $to -ErrorAction Stop
         } else {
-            Move-Item $cached $to -Force
+            Move-Item -LiteralPath $cached -Destination $to -Force -ErrorAction Stop
         }
     }
 }
@@ -165,7 +173,8 @@ function Invoke-Download ($url, $to, $cookies, $progress) {
 
     try {
         $s = $wres.getresponsestream()
-        $fs = [io.file]::openwrite($to)
+        # Restart from byte zero without leaving the tail of an interrupted transfer.
+        $fs = [io.file]::Create($to)
         $buffer = New-Object byte[] 2048
         $totalRead = 0
         $sw = [diagnostics.stopwatch]::StartNew()
@@ -338,6 +347,7 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
     $urlstxt = Join-Path $cachedir "$app.txt"
     $urlstxt_content = ''
     $download_finished = $true
+    $download_urls = @()
 
     # aria2 options
     $options = @(
@@ -384,16 +394,28 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
     }
 
     foreach ($url in $urls) {
+        $source = cache_path $app $version $url
         $data.$url = @{
             'target'    = Join-Path $dir (url_filename $url)
-            'cachename' = fname (cache_path $app $version $url)
-            'source'    = cache_path $app $version $url
+            'cachename' = fname $source
+            'source'    = $source
         }
 
-        if ((Test-Path $data.$url.source) -and -not((Test-Path "$($data.$url.source).aria2") -or (Test-Path $urlstxt)) -and $use_cache) {
+        if (!$use_cache) {
+            # --continue would otherwise treat an existing complete file as a finished download.
+            foreach ($cached_file in @($data.$url.source, "$($data.$url.source).aria2", "$($data.$url.source).aria2__temp")) {
+                if (Test-Path -LiteralPath $cached_file) {
+                    Remove-Item -LiteralPath $cached_file -Force -ErrorAction Stop
+                }
+            }
+        }
+
+        $controls = "$($data.$url.source).aria2", "$($data.$url.source).aria2__temp", $urlstxt
+        if ($use_cache -and (Test-Path -LiteralPath $data.$url.source) -and (Test-Path -LiteralPath $controls) -notcontains $true) {
             Write-Host "Loading $([char]0x1b)[36m$(url_remote_filename $url)$([char]0x1b)[0m from cache."
         } else {
             $download_finished = $false
+            $download_urls += $url
             # create aria2 input file content
             try {
                 $try_url = handle_special_urls $url
@@ -401,6 +423,7 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
                 if ($_.Exception.Response.StatusCode -eq 'Unauthorized') {
                     warn 'Token might be misconfigured.'
                 }
+                throw
             }
             $urlstxt_content += "$try_url`n"
             if (!$url.Contains('sourceforge.net')) {
@@ -471,7 +494,9 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
             try {
                 foreach ($url in $urls) {
-                    Invoke-CachedDownload $app $version $url "$($data.$url.target)" $cookies $use_cache
+                    # aria2 may have left an incomplete cache payload for a queued URL.
+                    $fallback_use_cache = $use_cache -and $url -notin $download_urls
+                    Invoke-CachedDownload $app $version $url $null $cookies $fallback_use_cache
                 }
             } catch {
                 Write-Host $_ -ForegroundColor DarkRed
@@ -481,9 +506,9 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
         }
 
         # remove aria2 input file when done
-        if (Test-Path $urlstxt, "$($data.$url.source).aria2*") {
-            Remove-Item $urlstxt -Force -ErrorAction SilentlyContinue
-            Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $urlstxt -Force -ErrorAction SilentlyContinue
+        foreach ($url in $urls) {
+            Remove-Item -LiteralPath "$($data.$url.source).aria2", "$($data.$url.source).aria2__temp" -Force -ErrorAction SilentlyContinue
         }
 
         # Revert console encoding
@@ -494,20 +519,24 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
         $metalink_filename = get_filename_from_metalink $data.$url.source
         if ($metalink_filename) {
-            Remove-Item $data.$url.source -Force
-            Rename-Item -Force (Join-Path -Path $cachedir -ChildPath $metalink_filename) $data.$url.source
+            Remove-Item -LiteralPath $data.$url.source -Force -ErrorAction Stop
+            Rename-Item -LiteralPath (Join-Path -Path $cachedir -ChildPath $metalink_filename) -NewName $data.$url.source -Force -ErrorAction Stop
         }
 
         # run hash checks
+        $copy_to = $null
         if ($check_hash) {
             $manifest_hash = hash_for_url $manifest $url $architecture
-            $ok, $err = check_hash $data.$url.source $manifest_hash $(show_app $app $bucket)
+            if ($use_cache -and $dir -ne $cachedir) {
+                $copy_to = $data.$url.target
+            }
+            $ok, $err = check_hash $data.$url.source $manifest_hash $(show_app $app $bucket) $copy_to
             if (!$ok) {
                 error $err
-                if (Test-Path $data.$url.source) {
+                if (Test-Path -LiteralPath $data.$url.source) {
                     # rm cached file
-                    Remove-Item $data.$url.source -Force -ErrorAction SilentlyContinue
-                    Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $data.$url.source -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath "$($data.$url.source).aria2", "$($data.$url.source).aria2__temp" -Force -ErrorAction SilentlyContinue
                 }
                 if ($url.Contains('sourceforge.net')) {
                     Write-Host -f yellow 'SourceForge.net is known for causing hash validation fails. Please try again before opening a ticket.'
@@ -517,15 +546,17 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
         }
 
         # copy or move file to target location
-        if (!(Test-Path $data.$url.source) ) {
+        if (!(Test-Path -LiteralPath $data.$url.source -PathType Leaf)) {
             abort $(new_issue_msg $app $bucket 'cached file not found')
         }
 
         if (!($dir -eq $cachedir)) {
             if ($use_cache) {
-                Copy-Item $data.$url.source $data.$url.target
+                if (!$check_hash) {
+                    Copy-Item -LiteralPath $data.$url.source -Destination $data.$url.target -ErrorAction Stop
+                }
             } else {
-                Move-Item $data.$url.source $data.$url.target -Force
+                Move-Item -LiteralPath $data.$url.source -Destination $data.$url.target -Force -ErrorAction Stop
             }
         }
     }
@@ -655,20 +686,20 @@ function download_json($url) {
 }
 
 function get_magic_bytes($file) {
-    if (!(Test-Path $file)) {
+    if (!(Test-Path -LiteralPath $file)) {
         return ''
     }
 
     if ((Get-Command Get-Content).parameters.ContainsKey('AsByteStream')) {
         # PowerShell Core (6.0+) '-Encoding byte' is replaced by '-AsByteStream'
-        return Get-Content $file -AsByteStream -TotalCount 8
+        return Get-Content -LiteralPath $file -AsByteStream -TotalCount 8
     } else {
-        return Get-Content $file -Encoding byte -TotalCount 8
+        return Get-Content -LiteralPath $file -Encoding byte -TotalCount 8
     }
 }
 
 function get_magic_bytes_pretty($file, $glue = ' ') {
-    if (!(Test-Path $file)) {
+    if (!(Test-Path -LiteralPath $file)) {
         return ''
     }
 
@@ -725,32 +756,75 @@ function hash_for_url($manifest, $url, $arch) {
     @($hashes)[$index]
 }
 
-function check_hash($file, $hash, $app_name) {
+function check_hash($file, $hash, $app_name, $copy_to = $null) {
     # returns (ok, err)
+    $algorithm = 'sha256'
+    $expected = $null
     if (!$hash) {
-        warn "Warning: No hash in manifest. SHA256 for '$(fname $file)' is:`n    $((Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLower())"
+        $label = 'SHA256'
+    } else {
+        Write-Host "Checking hash of $([char]0x1b)[36m$(url_remote_filename $url)$([char]0x1b)[0m... " -NoNewline
+        $algorithm, $expected = get_hash $hash
+        if ($null -eq $algorithm) {
+            return $false, $expected
+        }
+        $label = $algorithm.ToUpperInvariant()
+    }
+
+    if ($copy_to) {
+        $hashAlgorithm = switch ($algorithm) {
+            'md5' { [System.Security.Cryptography.MD5]::Create() }
+            'sha1' { [System.Security.Cryptography.SHA1]::Create() }
+            'sha256' { [System.Security.Cryptography.SHA256]::Create() }
+            'sha512' { [System.Security.Cryptography.SHA512]::Create() }
+        }
+        $inputStream = $null
+        $outputStream = $null
+        try {
+            $inputStream = [System.IO.File]::OpenRead($file)
+            $outputStream = [System.IO.File]::Create($copy_to)
+            $buffer = New-Object byte[] 81920
+            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                [void]$hashAlgorithm.TransformBlock($buffer, 0, $read, $buffer, 0)
+                $outputStream.Write($buffer, 0, $read)
+            }
+            [void]$hashAlgorithm.TransformFinalBlock((New-Object byte[] 0), 0, 0)
+            $actual = [System.BitConverter]::ToString($hashAlgorithm.Hash).Replace('-', '').ToLowerInvariant()
+        } catch {
+            if ($outputStream) {
+                $outputStream.Dispose()
+                $outputStream = $null
+                Remove-Item -LiteralPath $copy_to -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        } finally {
+            if ($outputStream) { $outputStream.Dispose() }
+            if ($inputStream) { $inputStream.Dispose() }
+            if ($hashAlgorithm) { $hashAlgorithm.Dispose() }
+        }
+    } else {
+        $actual = (Get-FileHash -LiteralPath $file -Algorithm $algorithm).Hash.ToLower()
+    }
+
+    if (!$hash) {
+        warn "Warning: No hash in manifest. $label for '$(fname $file)' is:`n    $actual"
         return $true, $null
     }
 
-    Write-Host "Checking hash of $([char]0x1b)[36m$(url_remote_filename $url)$([char]0x1b)[0m... " -NoNewline
-    $algorithm, $expected = get_hash $hash
-    if ($null -eq $algorithm) {
-        return $false, "Hash type '$algorithm' isn't supported."
-    }
-
-    $actual = (Get-FileHash -Path $file -Algorithm $algorithm).Hash.ToLower()
     $expected = $expected.ToLower()
-
     if ($actual -ne $expected) {
         $msg = "Hash check failed!`n"
         $msg += "App:         $app_name`n"
         $msg += "URL:         $url`n"
-        if (Test-Path $file) {
+        if (Test-Path -LiteralPath $file) {
             $msg += "First bytes: $((get_magic_bytes_pretty $file ' ').ToUpper())`n"
         }
         if ($expected -or $actual) {
             $msg += "Expected:    $expected`n"
             $msg += "Actual:      $actual"
+        }
+        if ($copy_to -and (Test-Path -LiteralPath $copy_to)) {
+            Remove-Item -LiteralPath $copy_to -Force -ErrorAction SilentlyContinue
         }
         return $false, $msg
     }

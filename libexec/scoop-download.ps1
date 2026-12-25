@@ -16,7 +16,7 @@
 # Options:
 #   -f, --force                     Force download (overwrite cache)
 #   -s, --skip-hash-check           Skip hash verification (use with caution!)
-#   -u, --no-update-scoop           Don't update Scoop before downloading if it's outdated
+#   -u, --no-update-scoop           Skip the automatic bucket refresh
 #   -a, --arch <32bit|64bit|arm64>  Use the specified architecture, if the app supports it
 
 . "$PSScriptRoot\..\lib\getopt.ps1"
@@ -46,13 +46,7 @@ $apps = $apps | Select-Object -Unique
 
 if (!$apps) { error '<app> missing'; my_usage; exit 1 }
 
-if (is_scoop_outdated) {
-    if ($opt.u -or $opt.'no-update-scoop') {
-        warn "Scoop is out of date."
-    } else {
-        & "$PSScriptRoot\scoop-update.ps1"
-    }
-}
+Update-ScoopBucketsIfOutdated -Skip:($opt.u -or $opt.'no-update-scoop')
 
 # we only want to show this warning once
 if(!$use_cache) { warn "Cache is being ignored." }
@@ -131,9 +125,9 @@ foreach ($curr_app in $apps) {
 
                 if(!$ok) {
                     error $err
-                    if(test-path $cached) {
+                    if (Test-Path -LiteralPath $cached) {
                         # rm cached file
-                        Remove-Item -force $cached
+                        Remove-Item -LiteralPath $cached -Force
                     }
                     if ($url -like '*sourceforge.net*') {
                         warn 'SourceForge.net is known for causing hash validation fails. Please try again before opening a ticket.'

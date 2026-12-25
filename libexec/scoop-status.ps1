@@ -44,9 +44,9 @@ if (!$no_remotes) {
 }
 
 if ($needs_update) {
-    warn "Scoop out of date. Run 'scoop update' to get the latest changes."
+    warn "Scoop out of date. Run 'scoop update' for the scheduled self-update, or enable 'scoop_auto_update' to update Scoop on every update command."
 } elseif ($bucket_needs_update) {
-    warn "Scoop bucket(s) out of date. Run 'scoop update' to get the latest changes."
+    warn "Scoop bucket(s) out of date. Run 'scoop update bucket' to get the latest changes."
 } elseif (!$script:network_failure -and !$no_remotes) {
     success 'Scoop is up to date.'
 }

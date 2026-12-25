@@ -47,6 +47,11 @@
 #       Could be used for testing specific functionalities before released into all users.
 #       If you want to receive updates earlier to test new functionalities use develop (see: 'https://github.com/ScoopInstaller/Scoop/issues/2939')
 #
+# scoop_auto_update: $true|$false
+#       When set to $true, every 'scoop update' command updates Scoop itself first.
+#       Otherwise, only 'scoop update' without a subcommand checks Scoop every 7 days.
+#       (Default is $false)
+#
 # proxy: [username:password@]host:port
 #       By default, Scoop will use the proxy settings from Internet Options, but with anonymous authentication.
 #
@@ -70,7 +75,7 @@
 #       Force apps updating to bucket's version.
 #
 # show_update_log: $true|$false
-#       Do not show changed commits on 'scoop update'
+#       Show changed commits on 'scoop update' (Default is $false)
 #
 # show_manifest: $true|$false
 #       Displays the manifest of every app that's about to

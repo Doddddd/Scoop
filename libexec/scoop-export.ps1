@@ -8,9 +8,9 @@
 $export = [ordered]@{}
 
 if ($args[0] -eq '-c' -or $args[0] -eq '--config') {
-    $export.config = $scoopConfig
+    $export.config = $scoopConfig.PSObject.Copy()
     # Remove machine-specific properties
-    foreach ($prop in 'last_update', 'root_path', 'global_path', 'cache_path', 'alias') {
+    foreach ($prop in 'last_update', 'last_scoop_update', 'root_path', 'global_path', 'cache_path', 'alias') {
         $export.config.PSObject.Properties.Remove($prop)
     }
 }

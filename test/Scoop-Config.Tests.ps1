@@ -13,6 +13,25 @@ Describe 'config' -Tag 'Scoop' {
         Remove-Item -Path $configFile -Force
     }
 
+    It 'keeps both update timestamps when saving a new configuration' {
+        $previousConfigHome = $env:XDG_CONFIG_HOME
+        try {
+            $env:XDG_CONFIG_HOME = $TestDrive
+            . "$PSScriptRoot\..\lib\core.ps1"
+            $configFile = Join-Path $TestDrive 'scoop/config.json'
+            is_scoop_outdated | Should -BeTrue
+            $configFile | Should -Not -Exist
+            set_config LAST_SCOOP_UPDATE '2026-01-01' | Out-Null
+            set_config LAST_UPDATE '2026-01-02' | Out-Null
+
+            $saved = load_cfg $configFile
+            $saved.last_scoop_update | Should -Be '2026-01-01'
+            $saved.last_update | Should -Be '2026-01-02'
+        } finally {
+            $env:XDG_CONFIG_HOME = $previousConfigHome
+        }
+    }
+
     It 'load_cfg should return null if config file does not exist' {
         load_cfg $configFile | Should -Be $null
     }

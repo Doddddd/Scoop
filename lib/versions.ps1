@@ -31,7 +31,7 @@ function Get-LatestVersion {
 function Select-CurrentVersion { # 'manifest.ps1'
     <#
     .SYNOPSIS
-        Select current version of installed app, from 'current\manifest.json' or modified time of version directory
+        Select the active directory from the current junction or installed version metadata
     .PARAMETER AppName
         App's name
     .PARAMETER Global
@@ -49,13 +49,16 @@ function Select-CurrentVersion { # 'manifest.ps1'
         $Global
     )
     process {
+        $currentVersion = $null
         $currentPath = "$(appdir $AppName $Global)\current"
-        if (!(get_config NO_JUNCTION)) {
-            $manifestPath = "$currentPath\scoop-manifest.json"
-            if (!(Test-Path $manifestPath)) { $manifestPath = "$currentPath\manifest.json" }
-            $currentVersion = (parse_json $manifestPath).version
-            if ($currentVersion -eq 'nightly') {
-                $currentVersion = (Get-Item $currentPath).Target | Split-Path -Leaf
+        if (!(get_config NO_JUNCTION) -and (Test-Path -LiteralPath $currentPath -PathType Container)) {
+            # A nightly or stale manifest need not name the directory that is
+            # actually in use. Cleanup must never remove the junction target.
+            $target = (Get-Item -LiteralPath $currentPath -Force).Target | Select-Object -First 1
+            if ($target) {
+                $currentVersion = Split-Path $target -Leaf
+            } else {
+                $currentVersion = (installed_manifest $AppName 'current' $Global).version
             }
         }
         if ($null -eq $currentVersion) {
@@ -73,7 +76,7 @@ function Select-CurrentVersion { # 'manifest.ps1'
 function Get-InstalledVersion {
     <#
     .SYNOPSIS
-        Get all installed version of app, by checking version directories' 'install.json'
+        Get installed versions by the timestamps of their Scoop installation records
     .PARAMETER AppName
         App's name
     .PARAMETER Global
@@ -95,16 +98,16 @@ function Get-InstalledVersion {
     )
     process {
         $appPath = appdir $AppName $Global
-        if (Test-Path $appPath) {
-            $versions = @((Get-ChildItem "$appPath\*\scoop-install.json", "$appPath\*\install.json" -ErrorAction SilentlyContinue |
-                        Sort-Object -Property LastWriteTimeUtc).Directory.Name | Select-Object -Unique)
-            return $versions | Where-Object { ($_ -ne 'current') -and ($_ -notlike '_*.old*') }
-        } else {
-            return @()
+        if (!(Test-Path -LiteralPath $appPath -PathType Container)) { return @() }
+
+        # Only Scoop's own record can identify an installation. A payload may
+        # contain an unrelated install.json with a different modification time.
+        $records = foreach ($dir in Get-ChildItem -LiteralPath $appPath -Directory -Attributes !ReparsePoint) {
+            if ($dir.Name -eq 'current' -or $dir.Name -like '_*.old*' -or $dir.Name -match '^_.*\.failed\.[\da-f-]{36}$') { continue }
+            Get-Item -LiteralPath "$($dir.FullName)\scoop-install.json" -ErrorAction Ignore
         }
+        $records | Sort-Object LastWriteTimeUtc | ForEach-Object { $_.Directory.Name }
     }
-    # Deprecated
-    # sort_versions (Get-ChildItem $appPath -dir -attr !reparsePoint | Where-Object { $null -ne $(Get-ChildItem $_.FullName) } | ForEach-Object { $_.Name })
 }
 
 function Compare-Version {

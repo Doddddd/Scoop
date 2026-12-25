@@ -49,7 +49,7 @@ param(
     [String] $App = '*',
     [String] $CommitMessageFormat = '<app>: Update to version <version>',
     [ValidateScript( {
-        if (!(Test-Path $_ -Type Container)) {
+        if (!(Test-Path -LiteralPath $_ -PathType Container)) {
             throw "$_ is not a directory!"
         } else {
             $true
@@ -64,13 +64,14 @@ param(
     [Switch] $ThrowError
 )
 
+. "$PSScriptRoot\..\lib\core.ps1"
 . "$PSScriptRoot\..\lib\manifest.ps1"
 . "$PSScriptRoot\..\lib\json.ps1"
 
-if ($App -ne '*' -and (Test-Path $App -PathType Leaf)) {
-    $Dir = Split-Path $App
+if ($App -ne '*' -and (Test-Path -LiteralPath $App -PathType Leaf)) {
+    $Dir = (Get-Item -LiteralPath $App -ErrorAction Stop).DirectoryName
 } elseif ($Dir) {
-    $Dir = Convert-Path $Dir
+    $Dir = Convert-Path -LiteralPath $Dir
 } else {
     throw "'-Dir' parameter required if '-App' is not a filepath!"
 }
@@ -103,16 +104,26 @@ if ($IsLinux -or $IsMacOS) {
     }
 }
 
-function execute($cmd, [ScriptBlock] $onError) {
-    Write-Host $cmd -ForegroundColor Green
-    $output = Invoke-Command ([scriptblock]::Create($cmd))
+function Invoke-Hub([string[]] $HubArgs, [ScriptBlock] $onError) {
+    Write-Host "hub $HubArgs" -ForegroundColor Green
+    $output = hub @HubArgs
 
-    if ($LASTEXITCODE -gt 0) {
-        if ($onError) { Invoke-Command $onError }
-        abort "^^^ Error! See above ^^^ (last command: $cmd)"
+    if (!$? -or $LASTEXITCODE -ne 0) {
+        if ($onError) { & $onError }
+        abort "^^^ Error! See above ^^^ (last command: hub $HubArgs)"
     }
 
     return $output
+}
+
+function update_manifests([String] $app, [Switch] $force_update) {
+    $completed = $false
+    & "$PSScriptRoot\checkver.ps1" -App $app -Dir $Dir -Update -ForceUpdate:$force_update -SkipUpdated:$SkipUpdated -ThrowError:$ThrowError -FailedApps $failedApps -Completed ([ref]$completed)
+    if (!$? -or !$completed) {
+        $message = "Checking or updating '$app' did not complete."
+        if ($ThrowError) { throw $message }
+        abort $message
+    }
 }
 
 function pull_requests($json, [String] $app, [String] $upstream, [String] $manifest, [String] $commitMessage) {
@@ -120,7 +131,7 @@ function pull_requests($json, [String] $app, [String] $upstream, [String] $manif
     $homepage = $json.homepage
     $branch = "manifest/$app-$version"
 
-    execute "hub checkout $OriginBranch"
+    Invoke-Hub 'checkout', $OriginBranch
     Write-Host "hub rev-parse --verify $branch" -ForegroundColor Green
     hub rev-parse --verify $branch
 
@@ -130,17 +141,11 @@ function pull_requests($json, [String] $app, [String] $upstream, [String] $manif
     }
 
     Write-Host "Creating update $app ($version) ..." -ForegroundColor DarkCyan
-    execute "hub checkout -b $branch"
-    execute "hub add $manifest"
-    execute "hub commit -m '$commitMessage"
+    Invoke-Hub 'checkout', '-b', $branch
+    Invoke-Hub 'add', $manifest
+    Invoke-Hub 'commit', '-m', $commitMessage
     Write-Host "Pushing update $app ($version) ..." -ForegroundColor DarkCyan
-    execute "hub push origin $branch"
-
-    if ($LASTEXITCODE -gt 0) {
-        error "Push failed! (hub push origin $branch)"
-        execute 'hub reset'
-        return
-    }
+    Invoke-Hub 'push', 'origin', $branch
 
     Start-Sleep 1
     Write-Host "Pull-Request update $app ($version) ..." -ForegroundColor DarkCyan
@@ -158,52 +163,84 @@ a new version of [$app]($homepage) is available.
 "@
 
     hub pull-request -m "$msg" -b "$upstream" -h "$branch"
-    if ($LASTEXITCODE -gt 0) {
-        execute 'hub reset'
+    if ($LASTEXITCODE -ne 0) {
+        Invoke-Hub 'reset'
         abort "Pull Request failed! (hub pull-request -m '$commitMessage' -b '$upstream' -h '$branch')"
     }
 }
 
 Write-Host 'Updating ...' -ForegroundColor DarkCyan
 if ($Push) {
-    execute "hub pull origin $OriginBranch"
-    execute "hub checkout $OriginBranch"
+    Invoke-Hub 'pull', 'origin', $OriginBranch
+    Invoke-Hub 'checkout', $OriginBranch
 } else {
-    execute "hub pull upstream $OriginBranch"
-    execute "hub push origin $OriginBranch"
+    Invoke-Hub 'pull', 'upstream', $OriginBranch
 }
 
-. "$PSScriptRoot\checkver.ps1" -App $App -Dir $Dir -Update -SkipUpdated:$SkipUpdated -ThrowError:$ThrowError
+$failedApps = @{}
+update_manifests $App
 if ($SpecialSnowflakes) {
     Write-Host "Forcing update on our special snowflakes: $($SpecialSnowflakes -join ',')" -ForegroundColor DarkCyan
     $SpecialSnowflakes -split ',' | ForEach-Object {
-        . "$PSScriptRoot\checkver.ps1" $_ -Dir $Dir -ForceUpdate -ThrowError:$ThrowError
+        update_manifests $_ -force_update
     }
 }
 
-hub diff --name-only | ForEach-Object {
-    $manifest = $_
-    if (!$manifest.EndsWith('.json')) {
-        return
+while ($failedApps.Count -gt 0) {
+    $failedManifests = @($failedApps.Keys)
+    if ($ThrowError) {
+        throw "Failed to check or update manifest(s): $($failedManifests -join ', ')"
+    }
+    Write-Host "Failed to check or update $($failedManifests.Count) manifest(s): $($failedManifests -join ', ')" -ForegroundColor DarkRed
+    # A closed input stream must not cause an unattended retry loop.
+    $answer = Read-Host 'Retry failed manifests? [y/N]'
+    if ($answer -notin 'y', 'yes') {
+        Write-Host 'Manifest update failures were not retried. No updates were pushed.' -ForegroundColor DarkRed
+        exit 1
     }
 
-    $app = ([System.IO.Path]::GetFileNameWithoutExtension($manifest))
-    $json = parse_json $manifest
-    if (!$json.version) {
-        error "Invalid manifest: $manifest ..."
-        return
+    $retryApps = @($failedApps.GetEnumerator() | ForEach-Object {
+        @{ Path = $_.Key; ForceUpdate = $_.Value }
+    })
+    foreach ($retryApp in $retryApps) {
+        if (Test-Path -LiteralPath $retryApp.Path -PathType Leaf) {
+            update_manifests $retryApp.Path -force_update:$retryApp.ForceUpdate
+        } else {
+            error "Failed manifest no longer exists: $($retryApp.Path)"
+        }
     }
+}
+
+# Validate the entire diff before publishing any branch.
+$changes = foreach ($manifest in (Invoke-Hub 'diff', '--name-only')) {
+    if (!$manifest.EndsWith('.json')) { continue }
+    $json = parse_json ([WildcardPattern]::Escape($manifest))
+    if (!$json.version) {
+        if ($ThrowError) { throw "Invalid manifest: $manifest" }
+        abort "Invalid manifest: $manifest"
+    }
+    [pscustomobject]@{ Path = $manifest; Manifest = $json }
+}
+
+if (!$Push) {
+    Invoke-Hub 'push', 'origin', $OriginBranch
+}
+
+foreach ($change in $changes) {
+    $manifest = $change.Path
+    $app = [System.IO.Path]::GetFileNameWithoutExtension($manifest)
+    $json = $change.Manifest
     $version = $json.version
     $CommitMessage = $CommitMessageFormat -replace '<app>',$app -replace '<version>',$version
     if ($Push) {
         Write-Host "Creating update $app ($version) ..." -ForegroundColor DarkCyan
-        execute "hub add $manifest"
+        Invoke-Hub 'add', $manifest
 
         # detect if file was staged, because it's not when only LF or CRLF have changed
-        $status = execute 'hub status --porcelain -uno'
-        $status = $status | Where-Object { $_ -match "M\s{2}.*$app.json" }
-        if ($status -and $status.StartsWith('M  ') -and $status.EndsWith("$app.json")) {
-            execute "hub commit -m '$commitMessage'"
+        $status = Invoke-Hub 'status', '--porcelain', '-uno'
+        $status = $status | Where-Object { $_ -eq "M  $manifest" }
+        if ($status) {
+            Invoke-Hub 'commit', '-m', $commitMessage
         } else {
             Write-Host "Skipping $app because only LF/CRLF changes were detected ..." -ForegroundColor Yellow
         }
@@ -214,12 +251,12 @@ hub diff --name-only | ForEach-Object {
 
 if ($Push) {
     Write-Host 'Rebasing local branch before push ...' -ForegroundColor DarkCyan
-    execute "hub pull --rebase --autostash origin $OriginBranch" { hub rebase --abort 2>$null; hub reset --hard }
+    Invoke-Hub 'pull', '--rebase', '--autostash', 'origin', $OriginBranch { hub rebase --abort 2>$null; hub reset --hard }
     Write-Host 'Pushing updates ...' -ForegroundColor DarkCyan
-    execute "hub push origin $OriginBranch"
+    Invoke-Hub 'push', 'origin', $OriginBranch
 } else {
     Write-Host "Returning to $OriginBranch branch and removing unstaged files ..." -ForegroundColor DarkCyan
-    execute "hub checkout -f $OriginBranch"
+    Invoke-Hub 'checkout', '-f', $OriginBranch
 }
 
-execute 'hub reset --hard'
+Invoke-Hub 'reset', '--hard'

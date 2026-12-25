@@ -116,6 +116,8 @@ function Open-ScoopDB {
 .PARAMETER InputObject
     System.Object[]
     The database item(s) to insert or replace.
+.PARAMETER ReplaceBucket
+    Replace all rows for this bucket in the same transaction, even if the new list is empty.
 .INPUTS
     System.Object[]
 .OUTPUTS
@@ -125,37 +127,49 @@ function Set-ScoopDBItem {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory, Position = 0, ValueFromPipeline)]
+        [AllowEmptyCollection()]
         [psobject[]]
-        $InputObject
+        $InputObject,
+        [string]
+        $ReplaceBucket
     )
 
     begin {
-        $db = Open-ScoopDB
-        $dbTrans = $db.BeginTransaction()
-        # TODO Support [hashtable]$InputObject
-        $colName = @($InputObject | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name)
-        $dbQuery = "INSERT OR REPLACE INTO app ($($colName -join ', ')) VALUES ($('@' + ($colName -join ', @')))"
-        $dbCommand = $db.CreateCommand()
-        $dbCommand.CommandText = $dbQuery
-        $dbCommand.CommandType = [System.Data.CommandType]::Text
+        $items = [System.Collections.Generic.List[psobject]]::new()
     }
     process {
-        foreach ($item in $InputObject) {
-            $item.PSObject.Properties | ForEach-Object {
-                $dbCommand.Parameters.AddWithValue("@$($_.Name)", $_.Value) | Out-Null
-            }
-            $dbCommand.ExecuteNonQuery() | Out-Null
-        }
+        $items.AddRange($InputObject)
     }
     end {
+        $db = Open-ScoopDB
+        $dbTrans = $dbCommand = $null
         try {
+            $dbTrans = $db.BeginTransaction()
+            $dbCommand = $db.CreateCommand()
+            $dbCommand.Transaction = $dbTrans
+            if ($ReplaceBucket) {
+                $dbCommand.CommandText = 'DELETE FROM app WHERE bucket = @Bucket'
+                $dbCommand.Parameters.AddWithValue('@Bucket', $ReplaceBucket) | Out-Null
+                $dbCommand.ExecuteNonQuery() | Out-Null
+            }
+            if ($items.Count) {
+                $colName = @($items[0] | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name)
+                $dbCommand.CommandText = "INSERT OR REPLACE INTO app ($($colName -join ', ')) VALUES ($('@' + ($colName -join ', @')))"
+            }
+            foreach ($item in $items) {
+                $dbCommand.Parameters.Clear()
+                foreach ($property in $item.PSObject.Properties) {
+                    $dbCommand.Parameters.AddWithValue("@$($property.Name)", $property.Value) | Out-Null
+                }
+                $dbCommand.ExecuteNonQuery() | Out-Null
+            }
             $dbTrans.Commit()
         } catch {
-            $dbTrans.Rollback()
-            throw $_
+            if ($dbTrans) { $dbTrans.Rollback() }
+            throw
         } finally {
-            $dbCommand.Dispose()
-            $dbTrans.Dispose()
+            if ($dbCommand) { $dbCommand.Dispose() }
+            if ($dbTrans) { $dbTrans.Dispose() }
             $db.Dispose()
         }
     }
@@ -167,22 +181,23 @@ function Set-ScoopDBItem {
 .DESCRIPTION
     Insert or replace Scoop app(s) into the database.
 .PARAMETER Path
-    System.String
-    The path to the bucket.
-.PARAMETER CommitHash
-    System.String
-    The commit hash to compare with the HEAD.
+    The manifest paths to index. If omitted, index all local buckets.
+.PARAMETER RebuildBucket
+    Replace this bucket's index with its current manifests instead of merging versions.
 .INPUTS
     None
 .OUTPUTS
     None
 #>
 function Set-ScoopDB {
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Path')]
     param (
-        [Parameter(Position = 0, ValueFromPipeline)]
+        [Parameter(ParameterSetName = 'Path', Position = 0, ValueFromPipeline)]
         [string[]]
-        $Path
+        $Path,
+        [Parameter(ParameterSetName = 'Rebuild', Mandatory)]
+        [string]
+        $RebuildBucket
     )
 
     begin {
@@ -190,7 +205,11 @@ function Set-ScoopDB {
         $arch = Get-DefaultArchitecture
     }
     process {
-        if ($Path.Count -eq 0) {
+        if ($RebuildBucket) {
+            $bucketPath = Find-BucketDirectory $RebuildBucket
+            $Path = @(Get-ChildItem -LiteralPath $bucketPath -Filter '*.json' -File -Recurse -ErrorAction Stop |
+                Select-Object -ExpandProperty FullName)
+        } elseif ($Path.Count -eq 0) {
             $bucketPath = Get-LocalBucket | ForEach-Object { Find-BucketDirectory $_ }
             $Path = (Get-ChildItem $bucketPath -Filter '*.json' -Recurse).FullName
         }
@@ -202,7 +221,7 @@ function Set-ScoopDB {
                         name        = $($_ -replace '.*[\\/]([^\\/]+)\.json$', '$1')
                         description = if ($manifest.description) { $manifest.description } else { '' }
                         version     = $manifest.version
-                        bucket      = $($_ -replace '.*buckets[\\/]([^\\/]+)(?:[\\/].*)', '$1')
+                        bucket      = if ($RebuildBucket) { $RebuildBucket } else { ($_ -replace '.*buckets[\\/]([^\\/]+)(?:[\\/].*)', '$1') }
                         manifest    = $manifestRaw
                         binary      = $(
                             $result = @()
@@ -235,8 +254,8 @@ function Set-ScoopDB {
         }
     }
     end {
-        if ($list.Count -ne 0) {
-            Set-ScoopDBItem $list
+        if ($list.Count -ne 0 -or $RebuildBucket) {
+            Set-ScoopDBItem -InputObject $list -ReplaceBucket $RebuildBucket
         }
     }
 }
